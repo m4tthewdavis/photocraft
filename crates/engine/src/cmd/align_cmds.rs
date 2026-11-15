@@ -250,12 +250,16 @@ fn auto_blend(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let fmt = fmt.ok_or(EngineError::NoDocument)?;
     let (weights, blended) = if method == "stack" {
-        let weights = pyramid::stack_weights(w, h, &luma, &alpha);
-        let blended = seamless.then(|| {
-            let refs: Vec<&[f32]> = imgs.iter().map(Vec::as_slice).collect();
-            let p = pyramid::StackFusion { halo, ..Default::default() };
-            pyramid::fuse_stack(w, h, fmt.channels(), &refs, &luma, &alpha, p)
-        });
+        let pyramid_err = |e: pyramid::BlendError| EngineError::Other(format!("Auto-Blend Layers: {e}"));
+        let weights = pyramid::stack_weights(w, h, &luma, &alpha).map_err(pyramid_err)?;
+        let blended = seamless
+            .then(|| {
+                let refs: Vec<&[f32]> = imgs.iter().map(Vec::as_slice).collect();
+                let p = pyramid::StackFusion { halo, ..Default::default() };
+                pyramid::fuse_stack(w, h, fmt.channels(), &refs, &luma, &alpha, p)
+            })
+            .transpose()
+            .map_err(pyramid_err)?;
         (weights, blended)
     } else {
         // Panorama: seams routed through agreement, multi-band blended (photo_cmds).

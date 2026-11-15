@@ -145,31 +145,76 @@ pub fn auto_levels(w: usize, h: usize) -> usize {
     n
 }
 
-/// Why [`blend`] refused its inputs.
+/// Which input of a pyramid blend a [`BlendError`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plane {
+    /// An interleaved `w × h × ch` image.
+    Image,
+    /// A `w × h` blend-weight plane.
+    Weights,
+    /// A `w × h` luminance plane.
+    Luma,
+    /// A `w × h` coverage (alpha) plane.
+    Alpha,
+}
+
+impl std::fmt::Display for Plane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Plane::Image => "image",
+            Plane::Weights => "weight",
+            Plane::Luma => "luminance",
+            Plane::Alpha => "coverage",
+        })
+    }
+}
+
+/// Why [`blend`], [`fuse_stack`], [`stack_weights`] or [`panorama_weights`] refused its inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlendError {
-    /// `images` and `weights` have different lengths.
-    Mismatched { images: usize, weights: usize },
-    /// `images[index]` holds fewer than `w × h × ch` samples.
-    ShortImage { index: usize, len: usize, need: usize },
-    /// `weights[index]` holds fewer than `w × h` samples.
-    ShortWeights { index: usize, len: usize, need: usize },
+    /// There are `len` planes of this kind, not one per image (`need`).
+    Mismatched { plane: Plane, len: usize, need: usize },
+    /// Plane `index` of this kind holds `len` samples, fewer than the `need` the size asks for.
+    Short { plane: Plane, index: usize, len: usize, need: usize },
     /// `w × h × ch` does not fit in `usize`.
     SizeOverflow,
+    /// [`StackFusion::energy_radius`] is above [`MAX_ENERGY_RADIUS`].
+    EnergyRadius(usize),
 }
 
 impl std::fmt::Display for BlendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
-            BlendError::Mismatched { images, weights } => write!(f, "{images} images but {weights} weight planes"),
-            BlendError::ShortImage { index, len, need } => write!(f, "image {index} has {len} samples, needs {need}"),
-            BlendError::ShortWeights { index, len, need } => write!(f, "weight plane {index} has {len} samples, needs {need}"),
+            BlendError::Mismatched { plane, len, need } => write!(f, "{len} {plane} planes for {need} images"),
+            BlendError::Short { plane, index, len, need } => write!(f, "{plane} plane {index} has {len} samples, needs {need}"),
             BlendError::SizeOverflow => f.write_str("image size overflows"),
+            BlendError::EnergyRadius(r) => write!(f, "energy radius {r} is above {MAX_ENERGY_RADIUS}"),
         }
     }
 }
 
 impl std::error::Error for BlendError {}
+
+/// `(w × h, w × h × ch)`, or [`BlendError::SizeOverflow`].
+fn plane_sizes(w: usize, h: usize, ch: usize) -> Result<(usize, usize), BlendError> {
+    let plane = w.checked_mul(h).ok_or(BlendError::SizeOverflow)?;
+    Ok((plane, plane.checked_mul(ch).ok_or(BlendError::SizeOverflow)?))
+}
+
+/// One `need`-sample slice per image (`n` of them), cut from `planes`; extra samples are ignored.
+fn checked<T: AsRef<[f32]>>(plane: Plane, planes: &[T], n: usize, need: usize) -> Result<Vec<&[f32]>, BlendError> {
+    if planes.len() != n {
+        return Err(BlendError::Mismatched { plane, len: planes.len(), need: n });
+    }
+    planes
+        .iter()
+        .enumerate()
+        .map(|(index, p)| {
+            let p = p.as_ref();
+            p.get(..need).ok_or(BlendError::Short { plane, index, len: p.len(), need })
+        })
+        .collect()
+}
 
 /// Blend `images` with per-pixel `weights` (any non-negative values; normalised per level).
 ///
@@ -177,21 +222,13 @@ impl std::error::Error for BlendError {}
 /// samples are ignored), one plane per image; otherwise a [`BlendError`]. No images blend to
 /// black.
 pub fn blend(w: usize, h: usize, ch: usize, images: &[&[f32]], weights: &[Vec<f32>], levels: usize) -> Result<Vec<f32>, BlendError> {
-    if images.len() != weights.len() {
-        return Err(BlendError::Mismatched { images: images.len(), weights: weights.len() });
-    }
-    let plane = w.checked_mul(h).ok_or(BlendError::SizeOverflow)?;
-    let need = plane.checked_mul(ch).ok_or(BlendError::SizeOverflow)?;
-    let mut pairs = Vec::with_capacity(images.len());
-    for (index, (img, wt)) in images.iter().zip(weights).enumerate() {
-        let img = img.get(..need).ok_or(BlendError::ShortImage { index, len: img.len(), need })?;
-        let wt = wt.get(..plane).ok_or(BlendError::ShortWeights { index, len: wt.len(), need: plane })?;
-        pairs.push((img, wt));
-    }
+    let (plane, need) = plane_sizes(w, h, ch)?;
+    let imgs = checked(Plane::Image, images, images.len(), need)?;
+    let wts = checked(Plane::Weights, weights, images.len(), plane)?;
     let levels = levels.max(1);
     let mut acc: Option<Vec<Level>> = None;
     let mut wsum: Option<Vec<Level>> = None;
-    for (img, wt) in pairs {
+    for (img, wt) in imgs.into_iter().zip(wts) {
         let lp = laplacian(w, h, ch, img, levels);
         let gp = gaussian(w, h, 1, wt, levels);
         let a = acc.get_or_insert_with(|| lp.iter().map(|l| Level { w: l.w, h: l.h, px: vec![0.0; l.px.len()] }).collect());
@@ -244,6 +281,9 @@ impl Default for StackFusion {
 /// Largest useful halo hardness: a weight's exponent is clamped to ±60 (a span of 1e52), which
 /// hardness 8 uses up over the practical range of energies.
 pub const HALO_MAX: f32 = 8.0;
+/// Largest [`StackFusion::energy_radius`]: a 33 × 33 window, wider than any level it is useful on
+/// (and the binomial weights stay exact in `u64`).
+pub const MAX_ENERGY_RADIUS: usize = 16;
 /// Reference energy the halo weights are relative to (a well-textured quarter-resolution band),
 /// so that `(RE / ref)^p` stays within f32 up to [`HALO_MAX`].
 const HALO_REF: f32 = 1e-4;
@@ -466,7 +506,13 @@ fn fold_halo(acc: &mut [Level], wsum: &mut Vec<Vec<f32>>, src: Option<&[Level]>,
 ///
 /// Images are folded in one at a time: only the running fused pyramid, one best-energy (or
 /// weight-sum) plane per level and the small residuals are held. Output is clamped to 0..=1.
-pub fn fuse_stack(w: usize, h: usize, ch: usize, images: &[&[f32]], luma: &[Vec<f32>], alpha: &[Vec<f32>], p: StackFusion) -> Vec<f32> {
+pub fn fuse_stack(w: usize, h: usize, ch: usize, images: &[&[f32]], luma: &[Vec<f32>], alpha: &[Vec<f32>], p: StackFusion) -> Result<Vec<f32>, BlendError> {
+    let (plane, need) = plane_sizes(w, h, ch)?;
+    let n = images.len();
+    let (images, luma, alpha) = (checked(Plane::Image, images, n, need)?, checked(Plane::Luma, luma, n, plane)?, checked(Plane::Alpha, alpha, n, plane)?);
+    if p.energy_radius > MAX_ENERGY_RADIUS {
+        return Err(BlendError::EnergyRadius(p.energy_radius));
+    }
     // Levels the pyramid can actually have (REDUCE stops at 1 × 1).
     let levels = {
         let want = p.levels.unwrap_or_else(|| stack_levels(w, h)).max(1);
@@ -487,7 +533,7 @@ pub fn fuse_stack(w: usize, h: usize, ch: usize, images: &[&[f32]], luma: &[Vec<
     // With halo control, per level coarser than the guide, the weight sum so far.
     let mut wsum: Vec<Vec<f32>> = Vec::new();
     let mut tops: Vec<Residual> = Vec::new();
-    for ((img, lm), al) in images.iter().zip(luma).zip(alpha) {
+    for ((img, lm), al) in images.into_iter().zip(luma).zip(alpha) {
         let lp = laplacian(w, h, ch, img, levels);
         let ll = laplacian(w, h, 1, lm, levels);
         let ga = gaussian(w, h, 1, al, levels);
@@ -536,7 +582,7 @@ pub fn fuse_stack(w: usize, h: usize, ch: usize, images: &[&[f32]], luma: &[Vec<
         }
     }
     if acc.is_empty() {
-        return vec![0.0; w * h * ch];
+        return Ok(vec![0.0; need]);
     }
     match halo {
         Some((g, _)) => {
@@ -558,7 +604,7 @@ pub fn fuse_stack(w: usize, h: usize, ch: usize, images: &[&[f32]], luma: &[Vec<
             }
         }
     }
-    collapse(&acc, ch).into_iter().map(|v| v.clamp(0.0, 1.0)).collect()
+    Ok(collapse(&acc, ch).into_iter().map(|v| v.clamp(0.0, 1.0)).collect())
 }
 
 fn box_blur1(w: usize, h: usize, v: &[f32], r: usize) -> Vec<f32> {
@@ -600,11 +646,18 @@ fn winner_take_all(scores: &[Vec<f32>], n: usize) -> Vec<Vec<f32>> {
 }
 
 /// Focus-stack weights: per pixel, the image with the most local detail (smoothed |∇²L|) wins.
-/// `luma[k]` is image k's luminance, `alpha[k]` its coverage.
-pub fn stack_weights(w: usize, h: usize, luma: &[Vec<f32>], alpha: &[Vec<f32>]) -> Vec<Vec<f32>> {
+/// `luma[k]` is image k's luminance, `alpha[k]` its coverage: one of each per image, each at
+/// least `w × h` samples, or a [`BlendError`].
+pub fn stack_weights(w: usize, h: usize, luma: &[Vec<f32>], alpha: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, BlendError> {
+    let (plane, _) = plane_sizes(w, h, 1)?;
+    let n = luma.len();
+    let (luma, alpha) = (checked(Plane::Luma, luma, n, plane)?, checked(Plane::Alpha, alpha, n, plane)?);
+    if plane == 0 {
+        return Ok(vec![Vec::new(); n]);
+    }
     let radius = (w.min(h) / 64).clamp(2, 12);
     let scores: Vec<Vec<f32>> = luma
-        .iter()
+        .into_iter()
         .zip(alpha)
         .map(|(l, a)| {
             let mut lap = vec![0.0f32; w * h];
@@ -618,14 +671,17 @@ pub fn stack_weights(w: usize, h: usize, luma: &[Vec<f32>], alpha: &[Vec<f32>]) 
             box_blur1(w, h, &lap, radius).iter().zip(a).map(|(s, a)| if *a > 0.5 { *s } else { -1.0 }).collect()
         })
         .collect();
-    winner_take_all(&scores, w * h)
+    Ok(winner_take_all(&scores, plane))
 }
 
 /// Panorama weights: each pixel goes to the image whose opaque area it lies deepest inside
 /// (chamfer distance to that image's transparent pixels), so seams run through overlaps.
-pub fn panorama_weights(w: usize, h: usize, alpha: &[Vec<f32>]) -> Vec<Vec<f32>> {
+/// Each coverage plane needs at least `w × h` samples, or a [`BlendError`].
+pub fn panorama_weights(w: usize, h: usize, alpha: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, BlendError> {
+    let (plane, _) = plane_sizes(w, h, 1)?;
+    let alpha = checked(Plane::Alpha, alpha, alpha.len(), plane)?;
     let scores: Vec<Vec<f32>> = alpha
-        .iter()
+        .into_iter()
         .map(|a| {
             // Two-pass 3-4 chamfer distance transform from transparent pixels / the border.
             let inf = 1.0e9f32;
@@ -648,7 +704,7 @@ pub fn panorama_weights(w: usize, h: usize, alpha: &[Vec<f32>]) -> Vec<Vec<f32>>
             d.iter().map(|v| if *v <= 0.0 { -1.0 } else { *v }).collect()
         })
         .collect();
-    winner_take_all(&scores, w * h)
+    Ok(winner_take_all(&scores, plane))
 }
 
 #[cfg(test)]
@@ -686,14 +742,15 @@ mod tests {
         let (w, h, ch) = (8, 4, 2);
         let img = vec![0.5f32; w * h * ch];
         let wt = vec![1.0f32; w * h];
-        assert_eq!(blend(w, h, ch, &[&img, &img], std::slice::from_ref(&wt), 3), Err(BlendError::Mismatched { images: 2, weights: 1 }));
-        assert_eq!(blend(w, h, ch, &[], std::slice::from_ref(&wt), 3), Err(BlendError::Mismatched { images: 0, weights: 1 }));
+        let mismatched = |len, need| Err(BlendError::Mismatched { plane: Plane::Weights, len, need });
+        assert_eq!(blend(w, h, ch, &[&img, &img], std::slice::from_ref(&wt), 3), mismatched(1, 2));
+        assert_eq!(blend(w, h, ch, &[], std::slice::from_ref(&wt), 3), mismatched(1, 0));
         let short = vec![0.5f32; w * h * ch - 1];
         assert_eq!(
             blend(w, h, ch, &[&img, &short], &[wt.clone(), wt.clone()], 3),
-            Err(BlendError::ShortImage { index: 1, len: w * h * ch - 1, need: w * h * ch })
+            Err(BlendError::Short { plane: Plane::Image, index: 1, len: w * h * ch - 1, need: w * h * ch })
         );
-        assert_eq!(blend(w, h, ch, &[&img], &[vec![1.0; 3]], 3), Err(BlendError::ShortWeights { index: 0, len: 3, need: w * h }));
+        assert_eq!(blend(w, h, ch, &[&img], &[vec![1.0; 3]], 3), Err(BlendError::Short { plane: Plane::Weights, index: 0, len: 3, need: w * h }));
         assert_eq!(blend(usize::MAX, 2, 1, &[], &[], 3), Err(BlendError::SizeOverflow));
         // Valid inputs still blend; extra samples are ignored; no images blend to black.
         let long: Vec<f32> = img.iter().copied().chain([9.0; 5]).collect();
@@ -704,6 +761,48 @@ mod tests {
     }
 
     #[test]
+    fn fusion_and_weights_reject_mismatched_or_short_inputs() {
+        // Each of these panicked (index out of bounds, overflow) or, for the mismatched counts,
+        // silently dropped images, before these returned a Result.
+        let (w, h, ch) = (8, 8, 2);
+        let d = StackFusion::default();
+        let (img, lm, one) = (vec![0.5f32; w * h * ch], vec![0.5f32; w * h], vec![1.0f32; w * h]);
+        let short = |plane, len, need| BlendError::Short { plane, index: 0, len, need };
+        assert_eq!(fuse_stack(w, h, ch, &[&img[..10]], std::slice::from_ref(&lm), std::slice::from_ref(&one), d), Err(short(Plane::Image, 10, w * h * ch)));
+        assert_eq!(fuse_stack(w, h, ch, &[&img], &[vec![0.5; 3]], std::slice::from_ref(&one), d), Err(short(Plane::Luma, 3, w * h)));
+        assert_eq!(fuse_stack(w, h, ch, &[&img], std::slice::from_ref(&lm), &[vec![1.0; 3]], d), Err(short(Plane::Alpha, 3, w * h)));
+        assert_eq!(
+            fuse_stack(w, h, ch, &[&img, &img], std::slice::from_ref(&lm), &[one.clone(), one.clone()], d),
+            Err(BlendError::Mismatched { plane: Plane::Luma, len: 1, need: 2 })
+        );
+        assert_eq!(fuse_stack(usize::MAX, 2, 1, &[], &[], &[], d), Err(BlendError::SizeOverflow));
+        for r in [MAX_ENERGY_RADIUS + 1, 40, usize::MAX] {
+            let p = StackFusion { energy_radius: r, ..d };
+            assert_eq!(fuse_stack(w, h, ch, &[&img], std::slice::from_ref(&lm), std::slice::from_ref(&one), p), Err(BlendError::EnergyRadius(r)));
+        }
+        let p = StackFusion { energy_radius: MAX_ENERGY_RADIUS, ..d };
+        assert!(fuse_stack(w, h, ch, &[&img], std::slice::from_ref(&lm), std::slice::from_ref(&one), p).is_ok(), "the largest radius still runs");
+
+        assert_eq!(stack_weights(w, h, &[vec![0.5; 3]], std::slice::from_ref(&one)), Err(short(Plane::Luma, 3, w * h)));
+        assert_eq!(stack_weights(w, h, std::slice::from_ref(&lm), &[vec![1.0; 3]]), Err(short(Plane::Alpha, 3, w * h)));
+        assert_eq!(
+            stack_weights(w, h, &[lm.clone(), lm.clone()], std::slice::from_ref(&one)),
+            Err(BlendError::Mismatched { plane: Plane::Alpha, len: 1, need: 2 })
+        );
+        assert_eq!(stack_weights(0, h, &[vec![]], &[vec![]]), Ok(vec![Vec::new()]), "an empty plane has empty weights");
+        assert_eq!(stack_weights(usize::MAX, 2, &[], &[]), Err(BlendError::SizeOverflow));
+
+        assert_eq!(panorama_weights(w, h, &[vec![1.0; 3]]), Err(short(Plane::Alpha, 3, w * h)));
+        assert_eq!(panorama_weights(usize::MAX, 2, &[]), Err(BlendError::SizeOverflow));
+        // Extra samples are ignored: the weights are one plane of w × h per image.
+        let long: Vec<f32> = one.iter().copied().chain([0.0; 4]).collect();
+        let wts = panorama_weights(w, h, &[long.clone(), one.clone()]).unwrap();
+        assert!(wts.len() == 2 && wts.iter().all(|p| p.len() == w * h));
+        let wts = stack_weights(w, h, &[lm.clone(), long.clone()], &[long, one]).unwrap();
+        assert!(wts.len() == 2 && wts.iter().all(|p| p.len() == w * h));
+    }
+
+    #[test]
     fn stack_picks_the_sharp_image() {
         let (w, h) = (48, 48);
         // Image 0 is sharp on the left (checker), image 1 on the right.
@@ -711,7 +810,7 @@ mod tests {
         let i0: Vec<f32> = (0..w * h).map(|i| if i % w < 24 { checker(i % w, i / w) } else { 0.5 }).collect();
         let i1: Vec<f32> = (0..w * h).map(|i| if i % w >= 24 { checker(i % w, i / w) } else { 0.5 }).collect();
         let ones = vec![1.0f32; w * h];
-        let wts = stack_weights(w, h, &[i0, i1], &[ones.clone(), ones]);
+        let wts = stack_weights(w, h, &[i0, i1], &[ones.clone(), ones]).unwrap();
         assert_eq!(wts[0][20 * w + 4], 1.0);
         assert_eq!(wts[1][20 * w + 44], 1.0);
     }
@@ -721,7 +820,7 @@ mod tests {
         let (w, h) = (60, 20);
         let a: Vec<f32> = (0..w * h).map(|i| if i % w < 40 { 1.0 } else { 0.0 }).collect();
         let b: Vec<f32> = (0..w * h).map(|i| if i % w >= 20 { 1.0 } else { 0.0 }).collect();
-        let wts = panorama_weights(w, h, &[a, b]);
+        let wts = panorama_weights(w, h, &[a, b]).unwrap();
         assert_eq!(wts[0][10 * w + 5], 1.0);
         assert_eq!(wts[1][10 * w + 55], 1.0);
         // The seam falls inside the overlap (20..40), near its middle.
@@ -805,15 +904,15 @@ mod tests {
         let ones = vec![1.0f32; w * h];
         let three = StackFusion { levels: Some(3), ..Default::default() };
         for p in [three, StackFusion { halo: 0.0, ..three }, StackFusion { guide: 1, ..three }, StackFusion { energy_radius: 0, ..three }] {
-            let out = fuse_stack(w, h, ch, &[&im, &im, &im], &[lm.clone(), lm.clone(), lm.clone()], &[ones.clone(), ones.clone(), ones.clone()], p);
+            let out = fuse_stack(w, h, ch, &[&im, &im, &im], &[lm.clone(), lm.clone(), lm.clone()], &[ones.clone(), ones.clone(), ones.clone()], p).unwrap();
             assert!(rms(&out, &im) < 1e-5, "{p:?}: {}", rms(&out, &im));
         }
         // One image, and none, are fine too.
-        assert!(rms(&fuse_stack(w, h, ch, &[&im], std::slice::from_ref(&lm), std::slice::from_ref(&ones), three), &im) < 1e-5);
-        assert_eq!(fuse_stack(w, h, ch, &[], &[], &[], three), vec![0.0; w * h * ch]);
+        assert!(rms(&fuse_stack(w, h, ch, &[&im], std::slice::from_ref(&lm), std::slice::from_ref(&ones), three).unwrap(), &im) < 1e-5);
+        assert_eq!(fuse_stack(w, h, ch, &[], &[], &[], three).unwrap(), vec![0.0; w * h * ch]);
         // More levels than the image has are clamped.
         let many = StackFusion { levels: Some(40), ..Default::default() };
-        assert!(rms(&fuse_stack(w, h, ch, &[&im], &[lm], &[ones], many), &im) < 1e-5);
+        assert!(rms(&fuse_stack(w, h, ch, &[&im], &[lm], &[ones], many).unwrap(), &im) < 1e-5);
     }
 
     #[test]
@@ -839,7 +938,7 @@ mod tests {
             StackFusion { halo: 0.0, energy_radius: 0, ..Default::default() },
             StackFusion { guide: 0, ..Default::default() },
         ] {
-            let out = fuse_stack(w, h, ch, &[&a, &b], &[la.clone(), lb.clone()], &[ones.clone(), ones.clone()], p);
+            let out = fuse_stack(w, h, ch, &[&a, &b], &[la.clone(), lb.clone()], &[ones.clone(), ones.clone()], p).unwrap();
             let err = rms(&out, &sharp);
             assert!(err < 0.3 * rms(&a, &sharp), "{p:?}: fused rms {err}");
             assert!(out.iter().skip(3).step_by(ch).all(|a| (a - 1.0).abs() < 1e-4), "alpha stays opaque");
@@ -852,10 +951,11 @@ mod tests {
             assert!(e1 < tol && e2 < tol, "{p:?}: {e1} {e2}");
         }
         // The old full-resolution weights and spline blend do worse on the same pair.
-        let wts = stack_weights(w, h, &[la, lb], &[ones.clone(), ones]);
+        let wts = stack_weights(w, h, &[la, lb], &[ones.clone(), ones]).unwrap();
         let old = blend(w, h, ch, &[&a, &b], &wts, auto_levels(w, h)).unwrap();
         let new =
-            fuse_stack(w, h, ch, &[&a, &b], &[luma_of(w, h, ch, &a), luma_of(w, h, ch, &b)], &[vec![1.0; w * h], vec![1.0; w * h]], StackFusion::default());
+            fuse_stack(w, h, ch, &[&a, &b], &[luma_of(w, h, ch, &a), luma_of(w, h, ch, &b)], &[vec![1.0; w * h], vec![1.0; w * h]], StackFusion::default())
+                .unwrap();
         assert!(rms(&new, &sharp) <= rms(&old, &sharp), "new {} old {}", rms(&new, &sharp), rms(&old, &sharp));
     }
 
@@ -880,7 +980,7 @@ mod tests {
         let alpha_b: Vec<f32> = (0..w * h).map(|i| if i % w < w / 2 { 1.0 } else { 0.0 }).collect();
         let (la, lb) = (luma_of(w, h, ch, &a), luma_of(w, h, ch, &b));
         for p in [StackFusion { halo: 0.0, ..Default::default() }, StackFusion { guide: 0, ..Default::default() }] {
-            let out = fuse_stack(w, h, ch, &[&a, &b], &[la.clone(), lb.clone()], &[vec![1.0; w * h], alpha_b.clone()], p);
+            let out = fuse_stack(w, h, ch, &[&a, &b], &[la.clone(), lb.clone()], &[vec![1.0; w * h], alpha_b.clone()], p).unwrap();
             // Left: the checker; right: A's gray, not B's white.
             assert!((out[(30 * w + 12) * ch] - sharp[(30 * w + 12) * ch]).abs() < 0.05, "{p:?}");
             for x in [60, 70, 90] {
@@ -913,7 +1013,7 @@ mod tests {
         let ones = vec![1.0f32; w * h];
         let fuse = |halo: f32, imgs: [&[f32]; 2]| {
             let l = [luma_of(w, h, ch, imgs[0]), luma_of(w, h, ch, imgs[1])];
-            fuse_stack(w, h, ch, &imgs, &l, &[ones.clone(), ones.clone()], StackFusion { halo, guide: 2, levels: Some(5), ..Default::default() })
+            fuse_stack(w, h, ch, &imgs, &l, &[ones.clone(), ones.clone()], StackFusion { halo, guide: 2, levels: Some(5), ..Default::default() }).unwrap()
         };
         let off = rms(&fuse(0.0, [&a, &b]), &a);
         assert!(off > 0.05, "without halo control the bump gets in: rms {off}");
@@ -938,10 +1038,10 @@ mod tests {
         let b = vec![0.5f32; w * h * ch];
         let ones = vec![1.0f32; w * h];
         let one = StackFusion { levels: Some(1), halo: 0.0, ..Default::default() };
-        let out = fuse_stack(w, h, ch, &[&b, &a], &[luma_of(w, h, ch, &b), luma_of(w, h, ch, &a)], &[ones.clone(), ones.clone()], one);
+        let out = fuse_stack(w, h, ch, &[&b, &a], &[luma_of(w, h, ch, &b), luma_of(w, h, ch, &a)], &[ones.clone(), ones.clone()], one).unwrap();
         assert!(rms(&out, &a) < 1e-6);
         // Identical measures average (the Pareto rule keeps both).
-        let out = fuse_stack(w, h, ch, &[&b, &a], &[luma_of(w, h, ch, &a), luma_of(w, h, ch, &a)], &[ones.clone(), ones], one);
+        let out = fuse_stack(w, h, ch, &[&b, &a], &[luma_of(w, h, ch, &a), luma_of(w, h, ch, &a)], &[ones.clone(), ones], one).unwrap();
         let mean: Vec<f32> = a.iter().zip(&b).map(|(x, y)| (x + y) / 2.0).collect();
         assert!(rms(&out, &mean) < 1e-6);
     }
