@@ -45,6 +45,7 @@
 
 use std::borrow::Cow;
 
+use crate::buffers::{BufferError, RunError, check_len, uncancelled};
 use crate::par;
 use crate::poisson::membrane_fill;
 
@@ -98,14 +99,15 @@ impl Default for CompleteParams {
 
 /// Content-aware completion of `hole` (see module docs), copying from any pixel outside it. Returns
 /// `None` when there is no fully-known patch to copy from (the caller can fall back to
-/// [`membrane_fill`]).
-pub fn complete(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], p: &CompleteParams) -> Option<Vec<f32>> {
-    // Never cancelled, so never `Err`.
-    complete_with(w, h, ch, img, hole, p, &photocraft_raster::Interrupt::NONE).unwrap_or(None)
+/// [`membrane_fill`]). `img` holds `w × h × ch` samples and `hole` `w × h` entries, or the
+/// completion is a [`BufferError`].
+pub fn complete(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], p: &CompleteParams) -> Result<Option<Vec<f32>>, BufferError> {
+    // Never cancelled; the fallback is unreachable.
+    uncancelled(complete_with(w, h, ch, img, hole, p, &photocraft_raster::Interrupt::NONE), || None)
 }
 
 /// [`complete`] that can be cancelled (checked per EM iteration, PatchMatch pass and row band)
-/// and reports progress (by pyramid level). `Err(Cancelled)` when `ctl` was cancelled.
+/// and reports progress (by pyramid level). [`RunError::Cancelled`] when `ctl` was cancelled.
 pub fn complete_with(
     w: usize,
     h: usize,
@@ -114,8 +116,8 @@ pub fn complete_with(
     hole: &[bool],
     p: &CompleteParams,
     ctl: &photocraft_raster::Interrupt,
-) -> Result<Option<Vec<f32>>, photocraft_raster::Cancelled> {
-    assert_eq!(hole.len(), w * h);
+) -> Result<Option<Vec<f32>>, RunError> {
+    check_len("hole", hole, w, h, 1)?;
     let px: Vec<Px> = hole.iter().map(|h| if *h { Px::Hole } else { Px::Source }).collect();
     complete_masked(w, h, ch, img, &px, p, ctl)
 }
@@ -130,7 +132,7 @@ pub fn complete_masked(
     px: &[Px],
     p: &CompleteParams,
     ctl: &photocraft_raster::Interrupt,
-) -> Result<Option<Vec<f32>>, photocraft_raster::Cancelled> {
+) -> Result<Option<Vec<f32>>, RunError> {
     Ok(complete_cow(w, h, ch, Cow::Borrowed(img), px, p, ctl)?.ok())
 }
 
@@ -144,7 +146,7 @@ pub fn complete_masked_owned(
     px: &[Px],
     p: &CompleteParams,
     ctl: &photocraft_raster::Interrupt,
-) -> Result<Result<Vec<f32>, Vec<f32>>, photocraft_raster::Cancelled> {
+) -> Result<Result<Vec<f32>, Vec<f32>>, RunError> {
     Ok(complete_cow(w, h, ch, Cow::Owned(img), px, p, ctl)?.map_err(Cow::into_owned))
 }
 
@@ -158,9 +160,9 @@ fn complete_cow<'a>(
     px: &'a [Px],
     p: &CompleteParams,
     ctl: &photocraft_raster::Interrupt,
-) -> Result<Result<Vec<f32>, Cow<'a, [f32]>>, photocraft_raster::Cancelled> {
-    assert_eq!(img.len(), w * h * ch);
-    assert_eq!(px.len(), w * h);
+) -> Result<Result<Vec<f32>, Cow<'a, [f32]>>, RunError> {
+    check_len("img", &img, w, h, ch)?;
+    check_len("px", px, w, h, 1)?;
     let Some(hb0) = hole_bounds(w, h, px) else { return Ok(Ok(img.into_owned())) };
     if ch == 0 {
         return Ok(Ok(Vec::new()));
@@ -201,7 +203,7 @@ fn complete_cow<'a>(
             None if sources.len() > 0 && (!thin || peel_affordable(lw, &lpx, hb, sources.len())) => {
                 onion_peel(lw, lh, ch, ri, &mut limg, &lpx, hb, &sources.all(&valid, lw), ctl)?
             }
-            None => fill_hole_with_membrane(&mut limg, &lpx, (lw, lh, ch), r, thin),
+            None => fill_hole_with_membrane(&mut limg, &lpx, (lw, lh, ch), r, thin)?,
         }
         if sources.len() == 0 {
             prev = Some(Coarser { w: lw, h: lh, img: limg, field: Vec::new(), tbox: tb });
@@ -355,7 +357,7 @@ fn copy_up_coarser(img: &mut [f32], px: &[Px], w: usize, ch: usize, hb: common::
 
 /// Starts the hole as a membrane over its surroundings, for where nothing can be copied. `dims`
 /// is the level's width, height and channel count.
-fn fill_hole_with_membrane(img: &mut [f32], px: &[Px], dims: (usize, usize, usize), r: usize, thin: bool) {
+fn fill_hole_with_membrane(img: &mut [f32], px: &[Px], dims: (usize, usize, usize), r: usize, thin: bool) -> Result<(), BufferError> {
     let (w, h, ch) = dims;
     let mut unknown: Vec<bool> = px.iter().map(|k| matches!(k, Px::Hole | Px::Void)).collect();
     // Across a thin hole the membrane starts a patch radius out, past the
@@ -366,12 +368,13 @@ fn fill_hole_with_membrane(img: &mut [f32], px: &[Px], dims: (usize, usize, usiz
             *u |= d <= r as f32;
         }
     }
-    let m = membrane_fill(w, h, ch, img, &unknown);
+    let m = membrane_fill(w, h, ch, img, &unknown)?;
     for (i, k) in px.iter().enumerate() {
         if *k == Px::Hole {
             img[i * ch..(i + 1) * ch].copy_from_slice(&m[i * ch..(i + 1) * ch]);
         }
     }
+    Ok(())
 }
 
 /// The coarser level's match for `(x, y)`, scaled up, where it lands on a valid source.

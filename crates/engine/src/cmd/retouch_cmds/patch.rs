@@ -81,7 +81,7 @@ pub(super) fn coverage(sel: &Surface, rect: Rect) -> Vec<f32> {
 /// plus a harmonic (smooth) correction `h` of the boundary mismatch, so `h` is solved on a grid of
 /// `step`×`step` cells and interpolated back, while the texture stays the full-resolution source.
 /// The live preview's approximation of [`heal_region`] (`step` 1 is exactly it).
-fn heal_region_coarse(fmt: &PixelFormat, src: &Region, dst: &Region, mask: &[bool], step: usize) -> Region {
+fn heal_region_coarse(fmt: &PixelFormat, src: &Region, dst: &Region, mask: &[bool], step: usize) -> Result<Region> {
     if step <= 1 {
         return heal_region(fmt, src, dst, mask);
     }
@@ -111,7 +111,7 @@ fn heal_region_coarse(fmt: &PixelFormat, src: &Region, dst: &Region, mask: &[boo
             diff[c * n..(c + 1) * n].iter_mut().for_each(|v| *v /= *m as f32);
         }
     }
-    let membrane = poisson::membrane_fill(cw, chh, n, &diff, &hole);
+    let membrane = poisson::membrane_fill(cw, chh, n, &diff, &hole)?;
     // Bilinear lookup of the membrane (cell centres at (c + 0.5) · step): the two cells and the
     // weight along one axis, per pixel coordinate.
     let lerp_at = |p: usize, cells: usize| {
@@ -140,7 +140,7 @@ fn heal_region_coarse(fmt: &PixelFormat, src: &Region, dst: &Region, mask: &[boo
         out.data.par_chunks_mut(w * n).enumerate().for_each(fill_row);
     }
     clamp_samples(fmt, &mut out.data);
-    out
+    Ok(out)
 }
 
 /// What a patch does, checked: the target layer, the selected area, and where it heals from and to.
@@ -190,7 +190,7 @@ fn plan(s: &Session, p: &Value) -> Result<Plan> {
 
 /// Heal `surf` at the selection (shifted by `dst_shift`) with texture read `src_shift` away, the
 /// membrane solved `step` times coarser (1 = exact). Returns the damaged rectangle.
-fn patch_surface(surf: &mut Surface, sel: &Surface, plan: &Plan, lock: bool, step: usize) -> Rect {
+fn patch_surface(surf: &mut Surface, sel: &Surface, plan: &Plan, lock: bool, step: usize) -> Result<Rect> {
     let Plan { canvas, area, dst_shift, src_shift, .. } = *plan;
     // The repaired area plus a two-pixel ring: the ring is the Dirichlet boundary of the solve. It is
     // clipped to where both the repaired and the sampled pixels lie on the canvas, so a patch at the
@@ -198,7 +198,7 @@ fn patch_surface(surf: &mut Surface, sel: &Surface, plan: &Plan, lock: bool, ste
     let dst_area = area.translate(dst_shift.0, dst_shift.1);
     let g = dst_area.inflate(2).intersect(&canvas).intersect(&canvas.translate(-src_shift.0, -src_shift.1));
     if g.is_empty() {
-        return Rect::EMPTY;
+        return Ok(Rect::EMPTY);
     }
     let fmt = surf.format();
     let dst = Region::read(surf, g);
@@ -207,8 +207,8 @@ fn patch_surface(surf: &mut Surface, sel: &Surface, plan: &Plan, lock: bool, ste
     // Selection coverage moved to the repaired place.
     let cov = coverage(sel, g.translate(-dst_shift.0, -dst_shift.1));
     let mask: Vec<bool> = cov.iter().map(|c| *c > 0.0).collect();
-    let healed = heal_region_coarse(&fmt, &src, &dst, &mask, step);
-    apply_coverage(surf, g, &cov, 1.0, None, lock, &healed, BlendMode::Normal)
+    let healed = heal_region_coarse(&fmt, &src, &dst, &mask, step)?;
+    Ok(apply_coverage(surf, g, &cov, 1.0, None, lock, &healed, BlendMode::Normal))
 }
 
 pub(super) fn patch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -219,7 +219,7 @@ pub(super) fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if plan.destination { "Patch (Destination)" } else { "Patch" };
     let dmg = run_stroke(s, label, plan.id, p, |pre, surf, _, lock| {
         let sel = pre.selection.as_ref().ok_or_else(|| bad(CMD, "select the area to patch first"))?;
-        Ok(patch_surface(surf, sel, &plan, lock, 1))
+        patch_surface(surf, sel, &plan, lock, 1)
     })?;
     Ok(json!({ "damage": damage_json(dmg), "offset": [plan.offset.0, plan.offset.1] }))
 }
@@ -241,7 +241,7 @@ pub fn preview(s: &Session, p: &Value, max_cells: u64, min_step: u32) -> Result<
     let mut doc = (*d.doc).clone();
     let sel = d.doc.selection.as_ref().ok_or_else(|| bad(CMD, "select the area to patch first"))?;
     let (surf, lock) = crate::channel_cmds::target_surface(&mut doc, plan.id, p)?;
-    let dmg = patch_surface(surf, sel, &plan, lock, step);
+    let dmg = patch_surface(surf, sel, &plan, lock, step)?;
     if let (Some(colors), Some(id)) = (crate::color_channels::target(s, p)?, plan.id) {
         crate::channel_cmds::restrict_to_color(&d.doc, &mut doc, id, colors)?;
     }

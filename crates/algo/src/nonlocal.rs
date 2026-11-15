@@ -527,7 +527,11 @@ impl Solver<'_> {
                 }
             }
             let unknown: Vec<bool> = (0..bw * bh).map(in_hole).collect();
-            crate::poisson::solve_membrane(bw, bh, &unknown, &mut v);
+            // Both planes are `bw × bh`, built above, so the solve cannot reject their shape; were
+            // it to, no shift is safer than an unsolved one.
+            if crate::poisson::solve_membrane(bw, bh, &unknown, &mut v).is_err() {
+                return vec![0.0; bw * bh];
+            }
             v
         };
         #[cfg(not(target_arch = "wasm32"))]

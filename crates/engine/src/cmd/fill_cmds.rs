@@ -294,7 +294,7 @@ fn content_aware_native_with_options(
     if img.len() != len * n {
         return Err(EngineError::Other("could not read the layer pixels".into()));
     }
-    Ok((window, fill(w, h, n, &img, &hole, &source, options)))
+    Ok((window, fill(w, h, n, &img, &hole, &source, options)?))
 }
 
 /// Photoshop's Content-Aware sampling window around the selection bounds `hole`

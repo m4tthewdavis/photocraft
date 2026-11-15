@@ -222,7 +222,14 @@ mod tests {
 
         let mut s = disc_session(8);
         let (before, layers) = (s.active().unwrap().revision, count(&s));
-        for bad in [json!({"maxObjects": 0}), json!({"maxObjects": 99}), json!({"maxObjects": "many"}), json!({"maxObjects": -1}), json!({"layer": u64::MAX}), json!({"layer": "x"})] {
+        for bad in [
+            json!({"maxObjects": 0}),
+            json!({"maxObjects": 99}),
+            json!({"maxObjects": "many"}),
+            json!({"maxObjects": -1}),
+            json!({"layer": u64::MAX}),
+            json!({"layer": "x"}),
+        ] {
             assert!(s.execute(CMD, bad.clone()).is_err(), "{bad}");
         }
         assert_eq!(s.active().unwrap().revision, before);

@@ -10,9 +10,10 @@
 //! Buffers are interleaved `w × h × ch` normalised floats (any model/depth) with `w × h` masks;
 //! deterministic.
 
+use crate::buffers::RunError;
 use crate::nonlocal::{Params, complete_with};
 use crate::poisson::membrane_fill_with;
-use photocraft_raster::{Cancelled, Interrupt};
+use photocraft_raster::Interrupt;
 
 /// `mask` plus everything it encloses: the cells from which no path of unmasked cells (4-connected)
 /// reaches the grid's border. A mask of the wrong length is returned unchanged.
@@ -123,7 +124,7 @@ const MIN_TILE: usize = 256;
 /// A sparse hole is filled in tiles eight times its thickness (at least [`MIN_TILE`] pixels), row
 /// by row, each with a margin of six times its thickness (at least 48 pixels): each tile sees the
 /// ones before it as filled, so the fill runs on across tile edges.
-pub fn remove_with(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], seed: u64, ctl: &Interrupt) -> Result<Vec<f32>, Cancelled> {
+pub fn remove_with(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], seed: u64, ctl: &Interrupt) -> Result<Vec<f32>, RunError> {
     let n = w.saturating_mul(h);
     if ch == 0 || hole.len() != n || img.len() != n.saturating_mul(ch) {
         return Ok(img.to_vec());
@@ -174,7 +175,7 @@ pub fn remove_with(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], se
 }
 
 /// Complete one hole, or diffuse it when there is no fully-known patch to copy from.
-fn fill(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], seed: u64, ctl: &Interrupt) -> Result<Vec<f32>, Cancelled> {
+fn fill(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], seed: u64, ctl: &Interrupt) -> Result<Vec<f32>, RunError> {
     match complete_with(w, h, ch, img, hole, &Params { seed, ..Params::default() }, ctl)? {
         Some(out) => Ok(out),
         None => membrane_fill_with(w, h, ch, img, hole, ctl),

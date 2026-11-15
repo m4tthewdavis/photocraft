@@ -2,6 +2,7 @@ use super::common::{Bounds, Px, Rng};
 use super::solver::{Best, LANES, known_sse, known_sse_any, known_sse_lanes, least_sum};
 use super::sources::{hole_bbox, integral, window_count};
 use super::{HoleIntegral, membrane_fill, par};
+use crate::buffers::{BufferError, check_len};
 
 /// Fill the hole from its edge inwards, one ring at a time: each pixel takes the centre of the
 /// source patch that best matches what is already known around it (the first in `sources` of
@@ -257,10 +258,13 @@ pub fn best_offset(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], ri
     best.map(|b| b.0)
 }
 
-/// Create texture: fill the hole with blocks of surrounding texture (see module docs).
-pub fn synthesize(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], block: usize, seed: u64) -> Vec<f32> {
+/// Create texture: fill the hole with blocks of surrounding texture (see module docs). `img` holds
+/// `w × h × ch` samples and `hole` `w × h` entries, or the result is a [`BufferError`].
+pub fn synthesize(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], block: usize, seed: u64) -> Result<Vec<f32>, BufferError> {
+    check_len("img", img, w, h, ch)?;
+    check_len("hole", hole, w, h, 1)?;
     let mut out = img.to_vec();
-    let Some((bx0, by0, bx1, by1)) = hole_bbox(w, h, hole) else { return out };
+    let Some((bx0, by0, bx1, by1)) = hole_bbox(w, h, hole) else { return Ok(out) };
     let b = block.max(4) as i32;
     let ov = (b / 3).max(1);
     let hs = integral(w, h, hole);
@@ -344,7 +348,7 @@ pub fn synthesize(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], blo
         }
         by += b;
     }
-    out
+    Ok(out)
 }
 
 /// The minimum-error cut through a band `across` wide and `along` long (Efros & Freeman's

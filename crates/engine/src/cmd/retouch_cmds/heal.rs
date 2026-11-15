@@ -19,7 +19,7 @@ fn pad_coverage(bounds: Rect, cov: &[f32], m: i32) -> (Rect, Vec<f32>) {
 
 /// Seamless-clone `src` into `dst` over the mask (both regions cover the same rect). The solve runs
 /// only on the mask's bounding box plus a one-pixel Dirichlet ring; the rest is `dst`.
-pub(super) fn heal_region(fmt: &PixelFormat, src: &Region, dst: &Region, mask: &[bool]) -> Region {
+pub(super) fn heal_region(fmt: &PixelFormat, src: &Region, dst: &Region, mask: &[bool]) -> Result<Region> {
     let w = dst.width();
     let bbox = mask.iter().enumerate().filter(|(_, m)| **m).fold(Rect::EMPTY, |r, (i, _)| {
         let (x, y) = (dst.rect.x0 + (i % w) as i32, dst.rect.y0 + (i / w) as i32);
@@ -27,12 +27,12 @@ pub(super) fn heal_region(fmt: &PixelFormat, src: &Region, dst: &Region, mask: &
     });
     let mut out = dst.clone();
     if bbox.is_empty() {
-        return out;
+        return Ok(out);
     }
     let r = bbox.inflate(1).intersect(&dst.rect);
     let (s, d) = (src.crop(r), dst.crop(r));
     let m: Vec<bool> = (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).map(|(x, y)| mask[dst.index(x, y)]).collect();
-    let mut data = poisson::seamless_clone(d.width(), d.height(), d.ch, &s.data, &d.data, &m);
+    let mut data = poisson::seamless_clone(d.width(), d.height(), d.ch, &s.data, &d.data, &m)?;
     clamp_samples(fmt, &mut data);
     let (n, rw) = (dst.ch, r.width() as usize);
     for y in r.y0..r.y1 {
@@ -40,7 +40,7 @@ pub(super) fn heal_region(fmt: &PixelFormat, src: &Region, dst: &Region, mask: &
         let i = (y - r.y0) as usize * rw * n;
         out.data[o..o + rw * n].copy_from_slice(&data[i..i + rw * n]);
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn healing_brush(s: &mut Session, p: &Value) -> Result<Value> {
@@ -61,7 +61,7 @@ pub(super) fn healing_brush(s: &mut Session, p: &Value) -> Result<Value> {
         // sampling several layers (so healing onto an empty layer matches the composite).
         let dst = if which == SampleLayers::Current { Region::read(surf, g) } else { composite_region(pre, id, which, g, fmt) };
         let mask: Vec<bool> = cov.iter().map(|c| *c > 0.0).collect();
-        let healed = heal_region(&fmt, &src, &dst, &mask);
+        let healed = heal_region(&fmt, &src, &dst, &mask)?;
         Ok(apply_coverage(surf, g, &cov, stroke.brush.opacity, sel, lock, &healed, mode))
     })?;
     Ok(clone_result(dmg, off, aligned, p, &stroke))
@@ -202,21 +202,28 @@ fn spot_heal_surface(surf: &mut Surface, pre: &Document, stroke: &Stroke, kind: 
     // membrane corrects (otherwise the Dirichlet data would be all zero and the blend a no-op).
     let domain = dilate(w, h, &hole, 2);
     let heal_mask = dilate(w, h, &hole, 1);
-    let content_aware =
-        |img: &[f32]| inpaint::complete(w, h, ch, img, &domain, &CompleteParams::default()).unwrap_or_else(|| poisson::membrane_fill(w, h, ch, img, &domain));
+    let content_aware = |img: &[f32]| -> Result<Vec<f32>> {
+        match inpaint::complete(w, h, ch, img, &domain, &CompleteParams::default())? {
+            Some(filled) => Ok(filled),
+            None => Ok(poisson::membrane_fill(w, h, ch, img, &domain)?),
+        }
+    };
     let filled = match kind {
-        SpotType::ContentAware => content_aware(&img.data),
-        SpotType::CreateTexture => inpaint::synthesize(w, h, ch, &img.data, &domain, (size / 4.0).clamp(6.0, 32.0) as usize, 0x5eed),
+        SpotType::ContentAware => content_aware(&img.data)?,
+        SpotType::CreateTexture => inpaint::synthesize(w, h, ch, &img.data, &domain, (size / 4.0).clamp(6.0, 32.0) as usize, 0x5eed)?,
         SpotType::ProximityMatch => {
             let ring = (size / 8.0).clamp(3.0, 16.0) as usize;
             match inpaint::best_offset(w, h, ch, &img.data, &domain, ring, margin) {
-                Some((dx, dy)) => proximity_source_patch(&img.data, w, h, ch, &domain, dx, dy).unwrap_or_else(|| content_aware(&img.data)),
-                None => content_aware(&img.data),
+                Some((dx, dy)) => match proximity_source_patch(&img.data, w, h, ch, &domain, dx, dy) {
+                    Some(patch) => patch,
+                    None => content_aware(&img.data)?,
+                },
+                None => content_aware(&img.data)?,
             }
         }
     };
     let src = Region { rect: region_rect, ch, data: filled };
-    let healed = heal_region(&fmt, &src, &img, &heal_mask);
+    let healed = heal_region(&fmt, &src, &img, &heal_mask)?;
     let dmg = bounds.intersect(&region_rect);
     let dmg_cov: Vec<f32> = (dmg.y0..dmg.y1).flat_map(|y| (dmg.x0..dmg.x1).map(move |x| (x, y))).map(|(x, y)| stroke_cov[img.index(x, y)]).collect();
     Ok(apply_coverage(surf, dmg, &dmg_cov, stroke.brush.opacity, sel, lock, &healed, BlendMode::Normal))

@@ -974,7 +974,7 @@ fn photomerge(s: &mut Session, p: &Value) -> Result<Value> {
                 ctx.check()?;
                 if fill {
                     ctx.progress(0.85, "Photomerge: filling edges");
-                    let filled = content_aware_fill(&b.composite, canvas);
+                    let filled = content_aware_fill(&b.composite, canvas)?;
                     doc.layers.push(Layer::new("Content-Aware Fill", LayerContent::Raster(filled)));
                 }
             } else {
@@ -1014,7 +1014,7 @@ fn photomerge(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Fills the transparent areas of a composite (inside its bounding rectangle) with
 /// content-aware fill, at a reduced scale for large panoramas.
-fn content_aware_fill(comp: &Surface, canvas: Rect) -> Surface {
+fn content_aware_fill(comp: &Surface, canvas: Rect) -> Result<Surface> {
     use photocraft_algo::content_aware::{FillOptions, fill};
     let fmt = comp.format();
     let n = fmt.channels();
@@ -1047,7 +1047,7 @@ fn content_aware_fill(comp: &Surface, canvas: Rect) -> Surface {
         hole[i] = a / cnt[i].max(1.0) < 0.99;
     }
     let source: Vec<bool> = hole.iter().map(|h| !h).collect();
-    let filled = fill(sw, sh, cc, &small, &hole, &source, &FillOptions::default());
+    let filled = fill(sw, sh, cc, &small, &hole, &source, &FillOptions::default())?;
     let mut s = Surface::new(fmt);
     for y in 0..h {
         let area = Rect::new(canvas.x0, canvas.y0 + y as i32, canvas.x1, canvas.y0 + y as i32 + 1);
@@ -1074,7 +1074,7 @@ fn content_aware_fill(comp: &Surface, canvas: Rect) -> Surface {
         s.write_region(area, &out);
     }
     s.prune();
-    s
+    Ok(s)
 }
 
 // ---------- Merge to HDR Pro ----------

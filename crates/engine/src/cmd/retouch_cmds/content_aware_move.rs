@@ -432,7 +432,7 @@ pub(super) fn land(
     if band.iter().any(|b| *b) {
         let allowed: Vec<bool> = avoid.iter().map(|o| !*o).collect();
         let opts = FillOptions { color_adaptation: if color == 0 { color_level("default") } else { color_amount(color) }, ..fill_options() };
-        buf.data = ctx.stage(stage.0, stage.1, label, |ctl| fill_with(w, h, n, &buf.data, &band, &allowed, &opts, ctl)).map_err(|_| EngineError::Cancelled)?;
+        buf.data = ctx.stage(stage.0, stage.1, label, |ctl| fill_with(w, h, n, &buf.data, &band, &allowed, &opts, ctl))?;
     }
     replace(doc, t, p, &buf, selected)
 }

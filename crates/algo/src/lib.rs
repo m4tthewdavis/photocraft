@@ -23,6 +23,7 @@ mod artistic;
 mod artistic_fx;
 mod blur;
 mod blur2;
+pub mod buffers;
 pub mod camera_raw;
 pub mod color_to_alpha;
 pub mod content_aware;
@@ -92,6 +93,7 @@ pub mod warp;
 pub mod wideangle;
 
 pub use artistic::{GALLERY_CATEGORIES, GalleryEffect, GalleryFilter, GalleryParam, GalleryParamKind};
+pub use buffers::{BufferError, RunError};
 pub use distort::MAX_WAVE_GENERATORS;
 pub use image::{Edge, Image};
 pub use params_ext::*;

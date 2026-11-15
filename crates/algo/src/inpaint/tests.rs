@@ -19,8 +19,8 @@ fn fit_matches_the_mean_before_the_contrast() {
 #[test]
 fn zero_width_images_complete_without_sizing_by_height() {
     let p = CompleteParams::default();
-    assert_eq!(complete(0, 1 << 40, 3, &[], &[], &p), Some(Vec::new()));
-    assert_eq!(complete(1 << 40, 0, 3, &[], &[], &p), Some(Vec::new()));
+    assert_eq!(complete(0, 1 << 40, 3, &[], &[], &p), Ok(Some(Vec::new())));
+    assert_eq!(complete(1 << 40, 0, 3, &[], &[], &p), Ok(Some(Vec::new())));
 }
 
 /// Smooth gradient plus deterministic fine noise.
@@ -63,14 +63,14 @@ fn completion_fills_blemish_from_texture() {
             dirty[i * ch..i * ch + ch].copy_from_slice(&[0.02, 0.02, 0.02]);
         }
     }
-    let out = complete(w, h, ch, &dirty, &hole, &CompleteParams::default()).unwrap();
+    let out = complete(w, h, ch, &dirty, &hole, &CompleteParams::default()).unwrap().unwrap();
     let before = hole_rmse(&dirty, &clean, &hole, ch);
     let after = hole_rmse(&out, &clean, &hole, ch);
     assert!(after < 0.06 && after < before * 0.15, "rmse before {before} after {after}");
     // Outside the hole untouched.
     assert!(out.iter().zip(&dirty).zip(hole.iter().flat_map(|h| [*h; 3])).all(|((a, b), h)| h || a == b));
     // Deterministic.
-    assert_eq!(out, complete(w, h, ch, &dirty, &hole, &CompleteParams::default()).unwrap());
+    assert_eq!(out, complete(w, h, ch, &dirty, &hole, &CompleteParams::default()).unwrap().unwrap());
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn completion_continues_structure() {
     let clean: Vec<f32> = (0..w * h).map(|i| if (i % w / 4) % 2 == 0 { 0.2 } else { 0.8 }).collect();
     let hole = disc(w, h, 40.0, 40.0, 7.0);
     let dirty: Vec<f32> = clean.iter().zip(&hole).map(|(c, h)| if *h { 0.5 } else { *c }).collect();
-    let out = complete(w, h, ch, &dirty, &hole, &CompleteParams::default()).unwrap();
+    let out = complete(w, h, ch, &dirty, &hole, &CompleteParams::default()).unwrap().unwrap();
     let err = hole_rmse(&out, &clean, &hole, ch);
     assert!(err < 0.15, "{err}");
 }
@@ -459,8 +459,34 @@ fn synthesis_fills_hole_with_plausible_values() {
     let (w, h, ch) = (64, 64, 3);
     let clean = texture(w, h);
     let hole = disc(w, h, 32.0, 32.0, 6.0);
-    let out = synthesize(w, h, ch, &clean, &hole, 8, 3);
+    let out = synthesize(w, h, ch, &clean, &hole, 8, 3).unwrap();
     let err = hole_rmse(&out, &clean, &hole, ch);
     assert!(err < 0.15, "{err}");
     assert!(out.iter().all(|v| v.is_finite()));
+}
+
+/// Regression: short or mismatched buffers used to abort on an `assert_eq!` in `complete_with`
+/// and `complete_cow` (or index out of range in `synthesize`); now they are errors.
+#[test]
+fn mismatched_buffers_are_errors() {
+    use crate::buffers::{BufferError, RunError};
+    let none = photocraft_raster::Interrupt::NONE;
+    let p = CompleteParams::default();
+    let (w, h, ch) = (16, 12, 3);
+    let img = texture(w, h);
+    let hole = disc(w, h, 8.0, 6.0, 3.0);
+    let px: Vec<Px> = hole.iter().map(|h| if *h { Px::Hole } else { Px::Source }).collect();
+    let short_hole = BufferError::LengthMismatch { buffer: "hole", expected: w * h, got: 5 };
+    assert_eq!(complete(w, h, ch, &img, &hole[..5], &p), Err(short_hole));
+    assert!(matches!(complete(w, h, ch, &img[..7], &hole, &p), Err(BufferError::LengthMismatch { buffer: "img", .. })));
+    assert_eq!(complete_with(w, h, ch, &img, &hole[..5], &p, &none), Err(RunError::Buffer(short_hole)));
+    assert!(matches!(complete_with(w, h, ch, &img[1..], &hole, &p, &none), Err(RunError::Buffer(BufferError::LengthMismatch { buffer: "img", .. }))));
+    assert!(matches!(complete_masked(w, h, ch, &img, &px[..9], &p, &none), Err(RunError::Buffer(BufferError::LengthMismatch { buffer: "px", .. }))));
+    assert!(matches!(complete_masked_owned(w, h, ch, img[..9].to_vec(), &px, &p, &none), Err(RunError::Buffer(_))));
+    assert!(matches!(complete(usize::MAX, 3, ch, &img, &hole, &p), Err(BufferError::SizeOverflow { .. })));
+    assert!(matches!(synthesize(w, h, ch, &img[..4], &hole, 8, 3), Err(BufferError::LengthMismatch { buffer: "img", .. })));
+    assert!(matches!(synthesize(w, h, ch, &img, &hole[..4], 8, 3), Err(BufferError::LengthMismatch { buffer: "hole", .. })));
+    // Well-formed buffers still complete.
+    let (w, h) = (48, 40);
+    assert!(complete(w, h, ch, &texture(w, h), &disc(w, h, 24.0, 20.0, 4.0), &p).unwrap().is_some());
 }

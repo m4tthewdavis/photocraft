@@ -366,25 +366,31 @@ fn algo_cases(out: &mut Vec<(String, String)>) {
         let hole = disc(w, h, w as f32 * 0.45, h as f32 * 0.55, w as f32 * 0.12, h as f32 * 0.1);
         for (name, adapt) in [("none", Adapt::NONE), ("default", content_aware::color_level("default")), ("veryHigh", content_aware::color_level("veryHigh"))] {
             let p = CompleteParams { adapt, seed: 5, ..Default::default() };
-            let r = inpaint::complete(w, h, ch, &img, &hole, &p);
+            let r = inpaint::complete(w, h, ch, &img, &hole, &p).expect("buffers are w × h × ch");
             out.push((format!("complete/{w}x{h}x{ch}/{name}"), r.map_or("none".into(), |v| hash_f32(&v))));
         }
         let src: Vec<bool> = (0..w * h).map(|i| (i % w) < w * 3 / 4).collect();
         let opts = FillOptions { rotations: content_aware::rotation_level("medium"), mirror: true, scale: ch == 3, seed: 2, ..Default::default() };
-        out.push((format!("fill/{w}x{h}x{ch}/variants"), hash_f32(&content_aware::fill(w, h, ch, &img, &hole, &src, &opts))));
-        let auto = content_aware::auto_sampling(w, h, ch, &img, &hole);
+        out.push((format!("fill/{w}x{h}x{ch}/variants"), hash_f32(&content_aware::fill(w, h, ch, &img, &hole, &src, &opts).expect("buffers are w × h × ch"))));
+        let auto = content_aware::auto_sampling(w, h, ch, &img, &hole).expect("buffers are w × h × ch");
         out.push((format!("auto/{w}x{h}x{ch}"), hash_f32(&auto.iter().map(|b| f32::from(u8::from(*b))).collect::<Vec<_>>())));
         out.push((format!("offset/{w}x{h}x{ch}"), format!("{:?}", inpaint::best_offset(w, h, ch, &img, &hole, 4, (w / 3) as i32))));
-        out.push((format!("synth/{w}x{h}x{ch}"), hash_f32(&inpaint::synthesize(w, h, ch, &img, &hole, 12, 0x5eed))));
+        out.push((format!("synth/{w}x{h}x{ch}"), hash_f32(&inpaint::synthesize(w, h, ch, &img, &hole, 12, 0x5eed).expect("buffers are w × h × ch"))));
     }
     // A hole wider than `refine_extent` (refine-only levels) and a long thin one.
     let (w, h, ch) = (900usize, 640usize, 3usize);
     let img = synth(w, h, ch, 77);
     let big = disc(w, h, 450.0, 320.0, 160.0, 120.0);
     let p = CompleteParams { adapt: content_aware::color_level("default"), ..Default::default() };
-    out.push(("complete/big/default".into(), inpaint::complete(w, h, ch, &img, &big, &p).map_or("none".into(), |v| hash_f32(&v))));
+    out.push((
+        "complete/big/default".into(),
+        inpaint::complete(w, h, ch, &img, &big, &p).expect("buffers are w × h × ch").map_or("none".into(), |v| hash_f32(&v)),
+    ));
     let thin: Vec<bool> = (0..w * h).map(|i| (100..800).contains(&(i % w)) && (300..312).contains(&(i / w))).collect();
-    out.push(("complete/thin/none".into(), inpaint::complete(w, h, ch, &img, &thin, &CompleteParams::default()).map_or("none".into(), |v| hash_f32(&v))));
+    out.push((
+        "complete/thin/none".into(),
+        inpaint::complete(w, h, ch, &img, &thin, &CompleteParams::default()).expect("buffers are w × h × ch").map_or("none".into(), |v| hash_f32(&v)),
+    ));
     // Roles: a void gap and a known-but-not-source area.
     let (w, h, ch) = (200usize, 160usize, 3usize);
     let img = synth(w, h, ch, 3);

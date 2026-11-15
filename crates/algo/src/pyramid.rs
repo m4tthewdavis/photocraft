@@ -27,6 +27,7 @@ pub struct Level {
     pub px: Vec<f32>,
 }
 
+use crate::buffers::{BufferError, check_len, plane_len};
 use crate::photo_util::{par_map, par_rows, par_rows2};
 
 const K: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
@@ -146,8 +147,17 @@ pub fn auto_levels(w: usize, h: usize) -> usize {
 }
 
 /// Blend `images` with per-pixel `weights` (any non-negative values; normalised per level).
-pub fn blend(w: usize, h: usize, ch: usize, images: &[&[f32]], weights: &[Vec<f32>], levels: usize) -> Vec<f32> {
-    assert_eq!(images.len(), weights.len());
+///
+/// Every image holds `w × h × ch` samples and every weight map `w × h`, one map per image; anything
+/// else is a [`BufferError`].
+pub fn blend(w: usize, h: usize, ch: usize, images: &[&[f32]], weights: &[Vec<f32>], levels: usize) -> Result<Vec<f32>, BufferError> {
+    if images.len() != weights.len() {
+        return Err(BufferError::CountMismatch { what: "images vs weight maps", left: images.len(), right: weights.len() });
+    }
+    for (img, wt) in images.iter().zip(weights) {
+        check_len("images", img, w, h, ch)?;
+        check_len("weights", wt, w, h, 1)?;
+    }
     let levels = levels.max(1);
     let mut acc: Option<Vec<Level>> = None;
     let mut wsum: Option<Vec<Level>> = None;
@@ -166,7 +176,7 @@ pub fn blend(w: usize, h: usize, ch: usize, images: &[&[f32]], weights: &[Vec<f3
             }
         }
     }
-    let (Some(mut a), Some(s)) = (acc, wsum) else { return vec![0.0; w * h * ch] };
+    let (Some(mut a), Some(s)) = (acc, wsum) else { return Ok(vec![0.0; plane_len(w, h, ch)?]) };
     for (l, sl) in a.iter_mut().zip(&s) {
         for i in 0..l.w * l.h {
             let k = sl.px[i];
@@ -175,7 +185,7 @@ pub fn blend(w: usize, h: usize, ch: usize, images: &[&[f32]], weights: &[Vec<f3
             }
         }
     }
-    collapse(&a, ch).into_iter().map(|v| v.clamp(0.0, 1.0)).collect()
+    Ok(collapse(&a, ch).into_iter().map(|v| v.clamp(0.0, 1.0)).collect())
 }
 
 /// Focus-stack fusion settings for [`fuse_stack`].
@@ -632,7 +642,7 @@ mod tests {
         let b = vec![0.8f32; w * h];
         let wa: Vec<f32> = (0..w * h).map(|i| if i % w < 32 { 1.0 } else { 0.0 }).collect();
         let wb: Vec<f32> = wa.iter().map(|v| 1.0 - v).collect();
-        let out = blend(w, h, 1, &[&a, &b], &[wa, wb], auto_levels(w, h));
+        let out = blend(w, h, 1, &[&a, &b], &[wa, wb], auto_levels(w, h)).unwrap();
         assert!((out[5 * w + 2] - 0.2).abs() < 1e-3);
         assert!((out[5 * w + 61] - 0.8).abs() < 1e-3);
         // The seam is a smooth ramp, not a step.
@@ -790,7 +800,7 @@ mod tests {
         }
         // The old full-resolution weights and spline blend do worse on the same pair.
         let wts = stack_weights(w, h, &[la, lb], &[ones.clone(), ones]);
-        let old = blend(w, h, ch, &[&a, &b], &wts, auto_levels(w, h));
+        let old = blend(w, h, ch, &[&a, &b], &wts, auto_levels(w, h)).unwrap();
         let new =
             fuse_stack(w, h, ch, &[&a, &b], &[luma_of(w, h, ch, &a), luma_of(w, h, ch, &b)], &[vec![1.0; w * h], vec![1.0; w * h]], StackFusion::default());
         assert!(rms(&new, &sharp) <= rms(&old, &sharp), "new {} old {}", rms(&new, &sharp), rms(&old, &sharp));
@@ -881,5 +891,22 @@ mod tests {
         let out = fuse_stack(w, h, ch, &[&b, &a], &[luma_of(w, h, ch, &a), luma_of(w, h, ch, &a)], &[ones.clone(), ones], one);
         let mean: Vec<f32> = a.iter().zip(&b).map(|(x, y)| (x + y) / 2.0).collect();
         assert!(rms(&out, &mean) < 1e-6);
+    }
+
+    /// Regression: mismatched image/weight counts and short buffers used to abort on an
+    /// `assert_eq!` (or an out-of-range index); now they are errors.
+    #[test]
+    fn blend_rejects_mismatched_buffers() {
+        let (w, h) = (8, 8);
+        let a = vec![0.5f32; w * h];
+        let wt = vec![1.0f32; w * h];
+        assert_eq!(
+            blend(w, h, 1, &[&a, &a], std::slice::from_ref(&wt), 2),
+            Err(BufferError::CountMismatch { what: "images vs weight maps", left: 2, right: 1 })
+        );
+        assert!(matches!(blend(w, h, 1, &[&a[..10]], std::slice::from_ref(&wt), 2), Err(BufferError::LengthMismatch { buffer: "images", .. })));
+        assert!(matches!(blend(w, h, 1, &[&a], &[vec![1.0; 3]], 2), Err(BufferError::LengthMismatch { buffer: "weights", .. })));
+        assert!(matches!(blend(usize::MAX, 2, 1, &[&a], &[wt], 2), Err(BufferError::SizeOverflow { .. })));
+        assert_eq!(blend(w, h, 1, &[], &[], 2), Ok(vec![0.0; w * h]));
     }
 }

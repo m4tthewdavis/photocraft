@@ -345,7 +345,7 @@ pub fn content_aware_plan_with(doc: &Document, id: LayerId, p: &Value, cmd: &str
             let (ww, wh) = (window.width() as usize, window.height() as usize);
             let (ox, oy) = ((window.x0 - rect.x0) as usize, (window.y0 - rect.y0) as usize);
             let area: Vec<bool> = match sampling.as_str() {
-                "auto" if window == rect => auto_sampling_with(w, h, n, &img, &hole, ctl).map_err(|_| EngineError::Cancelled)?,
+                "auto" if window == rect => auto_sampling_with(w, h, n, &img, &hole, ctl)?,
                 "auto" => {
                     let mut wimg = vec![0.0f32; ww * wh * n];
                     let mut whole = vec![false; ww * wh];
@@ -354,7 +354,7 @@ pub fn content_aware_plan_with(doc: &Document, id: LayerId, p: &Value, cmd: &str
                         wimg[y * ww * n..(y + 1) * ww * n].copy_from_slice(&img[s..s + ww * n]);
                         whole[y * ww..(y + 1) * ww].copy_from_slice(&hole[(oy + y) * w + ox..(oy + y) * w + ox + ww]);
                     }
-                    auto_sampling_with(ww, wh, n, &wimg, &whole, ctl).map_err(|_| EngineError::Cancelled)?
+                    auto_sampling_with(ww, wh, n, &wimg, &whole, ctl)?
                 }
                 _ => vec![true; ww * wh],
             };
@@ -423,7 +423,7 @@ fn content_aware_fill_as(s: &mut Session, p: &Value, cmd: &'static str, label: &
             let cover: Vec<f32> = (by0..by1).flat_map(|y| cover[y * w + bx0..y * w + bx1].iter().copied()).collect();
             let n_hole = cover.iter().filter(|c| **c > 0.0).count();
             ctx.check()?;
-            let mut filled = ctx.stage(0.05, 1.0, label, |ctl| fill_owned(w, h, n, img, &hole, &source, &opts, ctl)).map_err(|_| EngineError::Cancelled)?;
+            let mut filled = ctx.stage(0.05, 1.0, label, |ctl| fill_owned(w, h, n, img, &hole, &source, &opts, ctl))?;
             // Sampled from all layers: outside the fill area the window keeps the layer's pixels.
             if let Some(own) = layer_px {
                 filled.par_chunks_mut(n.max(1)).zip(own.par_chunks(n.max(1))).zip(hole.par_iter()).for_each(|((f, o), h)| {

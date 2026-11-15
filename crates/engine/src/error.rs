@@ -38,6 +38,24 @@ pub enum EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// A buffer of the wrong shape handed to an imaging algorithm: an internal fault, reported (not
+/// a panic) so the command fails and the document stays as it was.
+impl From<photocraft_algo::BufferError> for EngineError {
+    fn from(e: photocraft_algo::BufferError) -> Self {
+        EngineError::Other(format!("internal error: {e}"))
+    }
+}
+
+/// A cancelled run stays [`EngineError::Cancelled`]; a buffer error is reported as such.
+impl From<photocraft_algo::RunError> for EngineError {
+    fn from(e: photocraft_algo::RunError) -> Self {
+        match e {
+            photocraft_algo::RunError::Cancelled(_) => EngineError::Cancelled,
+            photocraft_algo::RunError::Buffer(b) => b.into(),
+        }
+    }
+}
+
 impl EngineError {
     /// Whether an approval-required error also carries the unknown-capacity warning: capacity was
     /// unknown when the estimate was made and the estimate is above the warning threshold. A

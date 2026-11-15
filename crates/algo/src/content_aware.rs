@@ -34,6 +34,7 @@ use std::borrow::Cow;
 
 use photocraft_raster::{Cancelled, Interrupt};
 
+use crate::buffers::{BufferError, RunError, check_len, uncancelled};
 use crate::inpaint::{Adapt, CompleteParams, Px, complete_masked, complete_masked_owned};
 use crate::par;
 use crate::poisson::membrane_fill_with;
@@ -207,10 +208,11 @@ fn variant(src: Src, deg: f32, scale: f32, mirror: bool, ctl: &Interrupt) -> Res
 
 /// Fill `hole` in `img`, copying only from pixels where `source` is true (and not in the hole).
 /// Returns the full buffer (unchanged outside the hole). Falls back to the membrane fill when
-/// nothing can be sampled.
-pub fn fill(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], source: &[bool], opts: &FillOptions) -> Vec<f32> {
+/// nothing can be sampled. `img` holds `w × h × ch` samples and `hole` and `source` `w × h`
+/// entries each, or the fill is a [`BufferError`].
+pub fn fill(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], source: &[bool], opts: &FillOptions) -> Result<Vec<f32>, BufferError> {
     // Never cancelled; the fallback (the input unchanged) is unreachable.
-    fill_with(w, h, ch, img, hole, source, opts, &photocraft_raster::Interrupt::NONE).unwrap_or_else(|_| img.to_vec())
+    uncancelled(fill_with(w, h, ch, img, hole, source, opts, &photocraft_raster::Interrupt::NONE), || img.to_vec())
 }
 
 /// [`fill`] that can be cancelled (see [`crate::inpaint::complete_with`]) and reports progress.
@@ -224,7 +226,7 @@ pub fn fill_with(
     source: &[bool],
     opts: &FillOptions,
     ctl: &photocraft_raster::Interrupt,
-) -> Result<Vec<f32>, photocraft_raster::Cancelled> {
+) -> Result<Vec<f32>, RunError> {
     fill_cow(w, h, ch, Cow::Borrowed(img), hole, source, opts, ctl)
 }
 
@@ -240,7 +242,7 @@ pub fn fill_owned(
     source: &[bool],
     opts: &FillOptions,
     ctl: &photocraft_raster::Interrupt,
-) -> Result<Vec<f32>, photocraft_raster::Cancelled> {
+) -> Result<Vec<f32>, RunError> {
     fill_cow(w, h, ch, Cow::Owned(img), hole, source, opts, ctl)
 }
 
@@ -254,10 +256,10 @@ fn fill_cow(
     source: &[bool],
     opts: &FillOptions,
     ctl: &photocraft_raster::Interrupt,
-) -> Result<Vec<f32>, photocraft_raster::Cancelled> {
-    assert_eq!(img.len(), w * h * ch);
-    assert_eq!(hole.len(), w * h);
-    assert_eq!(source.len(), w * h);
+) -> Result<Vec<f32>, RunError> {
+    check_len("img", &img, w, h, ch)?;
+    check_len("hole", hole, w, h, 1)?;
+    check_len("source", source, w, h, 1)?;
     if !hole.iter().any(|h| *h) {
         return Ok(img.into_owned());
     }
@@ -398,17 +400,18 @@ const AUTO_SIDE: usize = 384;
 /// pixel near a cluster prefers to be sampled, one far from all of them not, and one min cut
 /// (contrast-sensitive, so the boundary follows edges) settles the area. Returns the mask of
 /// pixels that may be copied from (never the hole). Falls back to everything outside the hole
-/// when the area would be too small to copy from.
-pub fn auto_sampling(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool]) -> Vec<bool> {
+/// when the area would be too small to copy from. `img` holds `w × h × ch` samples and `hole`
+/// `w × h` entries, or the result is a [`BufferError`].
+pub fn auto_sampling(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool]) -> Result<Vec<bool>, BufferError> {
     // Never cancelled; the fallback (everything outside the hole) is unreachable.
-    auto_sampling_with(w, h, ch, img, hole, &Interrupt::NONE).unwrap_or_else(|_| hole.iter().map(|h| !h).collect())
+    uncancelled(auto_sampling_with(w, h, ch, img, hole, &Interrupt::NONE), || hole.iter().map(|h| !h).collect())
 }
 
-/// [`auto_sampling`] that can be cancelled. `Err(Cancelled)` when `ctl` was cancelled.
-pub fn auto_sampling_with(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], ctl: &Interrupt) -> Result<Vec<bool>, Cancelled> {
+/// [`auto_sampling`] that can be cancelled: [`RunError::Cancelled`] when `ctl` was cancelled.
+pub fn auto_sampling_with(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], ctl: &Interrupt) -> Result<Vec<bool>, RunError> {
     use crate::segment::{FREE, HARD_FG, RgbImage, grid_cut_cancellable};
-    assert_eq!(img.len(), w * h * ch);
-    assert_eq!(hole.len(), w * h);
+    check_len("img", img, w, h, ch)?;
+    check_len("hole", hole, w, h, 1)?;
     let everything = || -> Vec<bool> { par::map(hole.len(), true, |i| !hole[i]) };
     if w == 0 || h == 0 || ch == 0 || !hole.iter().any(|h| *h) {
         return Ok(everything());

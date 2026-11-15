@@ -60,7 +60,7 @@ fn oracle(s: &Session, id: LayerId, color: bool, scale: bool, mirror: bool) -> V
     }
     let source: Vec<_> = hole.iter().map(|v| !v).collect();
     let options = FillOptions { color_adaptation: color_level(if color { "default" } else { "none" }), scale, mirror, seed: 7, ..Default::default() };
-    let filled = fill(WIDTH, HEIGHT, input.channels(), &pixels(s, id), &hole, &source, &options);
+    let filled = fill(WIDTH, HEIGHT, input.channels(), &pixels(s, id), &hole, &source, &options).unwrap();
     // Match the destination's sample encoding at 8/16-bit depth.
     let mut expected = input.clone();
     expected.write_region(s.active().unwrap().doc.bounds(), &filled);

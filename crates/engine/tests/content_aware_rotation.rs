@@ -59,7 +59,7 @@ fn oracle(s: &Session, id: LayerId, rotate: bool) -> Vec<f32> {
     let source: Vec<_> = hole.iter().map(|v| !v).collect();
     let options =
         FillOptions { color_adaptation: color_level("none"), rotations: if rotate { rotation_level("full") } else { vec![] }, seed: 7, ..Default::default() };
-    let output = fill(W, H, input.channels(), &pixels(s, id), &hole, &source, &options);
+    let output = fill(W, H, input.channels(), &pixels(s, id), &hole, &source, &options).unwrap();
     let mut encoded = input.clone();
     encoded.write_region(s.active().unwrap().doc.bounds(), &output);
     encoded.read_region(s.active().unwrap().doc.bounds())

@@ -75,7 +75,7 @@ fn cancelled_fill_stops_and_progress_reaches_one() {
     };
     let out = fill_with(w, h, 1, &img, &hole, &source, &FillOptions::default(), &photocraft_raster::Interrupt::new(&no, &progress)).unwrap();
     assert_eq!(f32::from_bits(last.load(Ordering::Relaxed)), 1.0);
-    assert_eq!(out, fill(w, h, 1, &img, &hole, &source, &FillOptions::default()), "same result as the plain fill");
+    assert_eq!(out, fill(w, h, 1, &img, &hole, &source, &FillOptions::default()).unwrap(), "same result as the plain fill");
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn auto_sampling_can_be_cancelled() {
     let hole: Vec<bool> = (0..w * h).map(|i| (80..110).contains(&(i % w)) && (60..90).contains(&(i / w))).collect();
     let yes = || true;
     assert!(auto_sampling_with(w, h, 3, &img, &hole, &Interrupt::cancel_only(&yes)).is_err());
-    assert_eq!(auto_sampling_with(w, h, 3, &img, &hole, &Interrupt::NONE).unwrap(), auto_sampling(w, h, 3, &img, &hole));
+    assert_eq!(auto_sampling_with(w, h, 3, &img, &hole, &Interrupt::NONE).unwrap(), auto_sampling(w, h, 3, &img, &hole).unwrap());
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn fills_only_the_hole_with_known_texture() {
     let (w, h) = (48, 32);
     let (img, hole) = stripes(w, h);
     let src = vec![true; w * h];
-    let out = fill(w, h, 1, &img, &hole, &src, &FillOptions { color_adaptation: Adapt::NONE, ..Default::default() });
+    let out = fill(w, h, 1, &img, &hole, &src, &FillOptions { color_adaptation: Adapt::NONE, ..Default::default() }).unwrap();
     for i in 0..w * h {
         if !hole[i] {
             assert_eq!(out[i], img[i]);
@@ -131,7 +131,7 @@ fn sampling_area_restricts_sources() {
     let img: Vec<f32> = (0..w * h).map(|i| if i % w < 20 { 0.1 } else { 0.9 }).collect();
     let hole: Vec<bool> = (0..w * h).map(|i| (16..24).contains(&(i % w)) && (6..14).contains(&(i / w))).collect();
     let right: Vec<bool> = (0..w * h).map(|i| i % w >= 24).collect();
-    let out = fill(w, h, 1, &img, &hole, &right, &FillOptions { color_adaptation: Adapt::NONE, ..Default::default() });
+    let out = fill(w, h, 1, &img, &hole, &right, &FillOptions { color_adaptation: Adapt::NONE, ..Default::default() }).unwrap();
     let mean: f32 = (0..w * h).filter(|i| hole[*i]).map(|i| out[i]).sum::<f32>() / 64.0;
     assert!(mean > 0.8, "mean {mean}");
 }
@@ -143,8 +143,8 @@ fn adaptations_run_and_stay_deterministic() {
     let rgb: Vec<f32> = img.iter().flat_map(|v| [*v, *v * 0.5, 1.0 - *v]).collect();
     let src = vec![true; w * h];
     let opts = FillOptions { color_adaptation: color_level("high"), rotations: rotation_level("low"), scale: true, mirror: true, seed: 7 };
-    let a = fill(w, h, 3, &rgb, &hole, &src, &opts);
-    let b = fill(w, h, 3, &rgb, &hole, &src, &opts);
+    let a = fill(w, h, 3, &rgb, &hole, &src, &opts).unwrap();
+    let b = fill(w, h, 3, &rgb, &hole, &src, &opts).unwrap();
     assert_eq!(a, b);
     assert!(a.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
 }
@@ -156,7 +156,7 @@ fn color_adaptation_follows_a_gradient() {
     let img: Vec<f32> = (0..w * h).map(|i| (i % w) as f32 / w as f32).collect();
     let hole: Vec<bool> = (0..w * h).map(|i| (14..26).contains(&(i % w)) && (5..15).contains(&(i / w))).collect();
     let src = vec![true; w * h];
-    let out = fill(w, h, 1, &img, &hole, &src, &FillOptions { color_adaptation: color_level("veryHigh"), ..Default::default() });
+    let out = fill(w, h, 1, &img, &hole, &src, &FillOptions { color_adaptation: color_level("veryHigh"), ..Default::default() }).unwrap();
     let err: f32 = (0..w * h).filter(|i| hole[*i]).map(|i| (out[i] - img[i]).abs()).sum::<f32>() / 120.0;
     assert!(err < 0.12, "mean error {err}");
 }
@@ -174,7 +174,7 @@ fn color_adaptation_leaves_a_smooth_gradient_untinted() {
     let hole: Vec<bool> = (0..w * h).map(|i| (50..70).contains(&(i % w)) && (20..40).contains(&(i / w))).collect();
     let src = vec![true; w * h];
     for level in ["none", "default", "high", "veryHigh"] {
-        let out = fill(w, h, 3, &img, &hole, &src, &FillOptions { color_adaptation: color_level(level), ..Default::default() });
+        let out = fill(w, h, 3, &img, &hole, &src, &FillOptions { color_adaptation: color_level(level), ..Default::default() }).unwrap();
         let (out, img) = (&out, &img);
         let worst = (0..w * h).filter(|i| hole[*i]).flat_map(|i| (0..3).map(move |c| (out[i * 3 + c] - img[i * 3 + c]).abs())).fold(0.0f32, f32::max);
         assert!(worst < 3.0 / 255.0, "{level}: off by {}", worst * 255.0);
@@ -233,7 +233,7 @@ fn auto_sampling_keeps_what_looks_like_the_surroundings() {
     for band in [false, true] {
         let img: Vec<f32> = (0..w * h * 3).map(|i| shade((i / 3) % w, band) + (tex[i] - 0.5) * 0.1).collect();
         let hole: Vec<bool> = (0..w * h).map(|i| (75..125).contains(&(i % w)) && (75..125).contains(&(i / w))).collect();
-        let area = auto_sampling(w, h, 3, &img, &hole);
+        let area = auto_sampling(w, h, 3, &img, &hole).unwrap();
         let frac = |x0: usize, x1: usize| {
             let n = (0..w * h).filter(|i| (x0..x1).contains(&(i % w)) && !hole[*i]).count();
             (0..w * h).filter(|i| (x0..x1).contains(&(i % w)) && area[*i]).count() as f32 / n as f32
@@ -266,7 +266,7 @@ fn auto_sampling_keeps_the_surroundings_of_every_part_of_a_thin_selection() {
     let line = |i: usize| (30..870).contains(&(i % w)) && (180..192).contains(&(i / w));
     let knob = |i: usize| ((i % w) as f32 - 795.0).hypot((i / w) as f32 - 510.0) < 10.0;
     let hole: Vec<bool> = (0..w * h).map(|i| line(i) || knob(i)).collect();
-    let area = auto_sampling(w, h, 3, &img, &hole);
+    let area = auto_sampling(w, h, 3, &img, &hole).unwrap();
     let around_knob = (0..w * h).filter(|&i| !hole[i] && ((i % w) as f32 - 795.0).hypot((i / w) as f32 - 510.0) < 24.0);
     let (n, kept) = around_knob.fold((0, 0), |(n, k), i| (n + 1, k + usize::from(area[i])));
     assert!(kept as f32 > 0.9 * n as f32, "{kept} of {n} pixels around the knob");
@@ -292,7 +292,7 @@ fn without_colour_adaptation_the_fill_copies_pixels_exactly() {
     // Votes of identical copies average to the copy up to float rounding.
     let key = |v: &[f32], i: usize| [0, 1, 2].map(|c| (v[i * 3 + c] * 1e5).round() as i64);
     let known: std::collections::HashSet<[i64; 3]> = (0..w * h).filter(|i| !hole[*i]).map(|i| key(&img, i)).collect();
-    let out = fill(w, h, 3, &img, &hole, &vec![true; w * h], &FillOptions { color_adaptation: Adapt::NONE, ..Default::default() });
+    let out = fill(w, h, 3, &img, &hole, &vec![true; w * h], &FillOptions { color_adaptation: Adapt::NONE, ..Default::default() }).unwrap();
     let exact = (0..w * h).filter(|i| hole[*i] && known.contains(&key(&out, *i))).count();
     assert!(exact as f32 > 0.2 * 1600.0, "{exact} of 1600 filled pixels are exact copies");
     // And the fill is as busy as the noise around it, not a blur of it.
@@ -421,8 +421,8 @@ fn blotch_error(w: usize, h: usize, out: &[f32], clean: &[f32], hole: &[bool]) -
 fn thin_objects_leave_no_ghost_and_none_of_their_colour() {
     let (w, h) = (360, 270);
     let (img, clean, hole) = strings_scene(w, h, 2.0);
-    let source = auto_sampling(w, h, 3, &img, &hole);
-    let out = fill(w, h, 3, &img, &hole, &source, &FillOptions::default());
+    let source = auto_sampling(w, h, 3, &img, &hole).unwrap();
+    let out = fill(w, h, 3, &img, &hole, &source, &FillOptions::default()).unwrap();
     let blotch = blotch_error(w, h, &out, &clean, &hole);
     let luma = |v: &[f32], i: usize| (v[i * 3] + v[i * 3 + 1] + v[i * 3 + 2]) / 3.0;
     let bright = (0..w * h).filter(|&i| hole[i] && luma(&out, i) > luma(&clean, i) + 0.06).count();
@@ -442,4 +442,30 @@ fn variant_geometry() {
     let v = variant(src, 0.0, 0.8, true, &Interrupt::NONE).unwrap();
     assert_eq!((v.w, v.h), (8, 5));
     assert!(v.ok.iter().filter(|o| **o).count() > 20);
+}
+
+/// Regression: short or mismatched buffers used to abort on an `assert_eq!` in `fill_cow` and
+/// `auto_sampling_with`; now they are errors (and `fill` no longer hands back the input).
+#[test]
+fn mismatched_buffers_are_errors() {
+    use crate::buffers::{BufferError, RunError};
+    let none = Interrupt::NONE;
+    let (w, h, ch) = (24, 16, 3);
+    let img = vec![0.5f32; w * h * ch];
+    let hole: Vec<bool> = (0..w * h).map(|i| (8..14).contains(&(i % w)) && (6..10).contains(&(i / w))).collect();
+    let source: Vec<bool> = hole.iter().map(|h| !h).collect();
+    let o = FillOptions::default();
+    let is_len = |e: &BufferError, name: &str| matches!(e, BufferError::LengthMismatch { buffer, .. } if *buffer == name);
+    assert!(fill(w, h, ch, &img[..5], &hole, &source, &o).is_err_and(|e| is_len(&e, "img")));
+    assert!(fill(w, h, ch, &img, &hole[..5], &source, &o).is_err_and(|e| is_len(&e, "hole")));
+    assert!(fill(w, h, ch, &img, &hole, &source[..5], &o).is_err_and(|e| is_len(&e, "source")));
+    assert!(matches!(fill_with(w, h, ch, &img[1..], &hole, &source, &o, &none), Err(RunError::Buffer(_))));
+    assert!(matches!(fill_owned(w, h, ch, img[1..].to_vec(), &hole, &source, &o, &none), Err(RunError::Buffer(_))));
+    assert!(matches!(fill(usize::MAX, 2, ch, &img, &hole, &source, &o), Err(BufferError::SizeOverflow { .. })));
+    assert!(auto_sampling(w, h, ch, &img[..9], &hole).is_err_and(|e| is_len(&e, "img")));
+    assert!(auto_sampling(w, h, ch, &img, &hole[..9]).is_err_and(|e| is_len(&e, "hole")));
+    assert!(matches!(auto_sampling_with(w, h, ch, &img, &hole[1..], &none), Err(RunError::Buffer(_))));
+    // Well-formed buffers still fill.
+    assert_eq!(fill(w, h, ch, &img, &hole, &source, &o).map(|v| v.len()), Ok(w * h * ch));
+    assert_eq!(auto_sampling(w, h, ch, &img, &hole).map(|v| v.len()), Ok(w * h));
 }

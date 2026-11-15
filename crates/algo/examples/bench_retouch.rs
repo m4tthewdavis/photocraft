@@ -20,7 +20,7 @@ fn main() {
         let r = d as f32 / 2.0;
         let mask: Vec<bool> = (0..w * h).map(|i| ((i % w) as f32 - n as f32 / 2.0).hypot((i / w) as f32 - n as f32 / 2.0) < r).collect();
         let t = Instant::now();
-        let out = poisson::seamless_clone(w, h, ch, &src, &img, &mask);
+        let out = poisson::seamless_clone(w, h, ch, &src, &img, &mask).expect("buffers are w × h × ch");
         println!("seamless_clone  {d:>3} px disc: {:>8.1?} ({})", t.elapsed(), out.len());
         // Completion on a region with a margin, like Spot Healing.
         let m = d + 16;

@@ -18,6 +18,8 @@
 //! Buffers are planar-per-call but interleaved at the API: `w × h × ch` normalised floats in any
 //! colour model (channels are solved independently, in parallel on native targets).
 
+use crate::buffers::{BufferError, RunError, check_len};
+
 /// Convergence threshold (max per-sweep update) for the SOR sweeps.
 const TOL: f32 = 2e-5;
 /// SOR sweeps (cap) and relaxation factor on every level above the coarsest: tuned so a 96×72 disc
@@ -27,11 +29,13 @@ const FINE_OMEGA: f32 = 1.7;
 
 /// Solve `Δv = 0` on `unknown` pixels with Dirichlet values from the known pixels of `v`
 /// (out-of-grid neighbours are ignored, i.e. a Neumann boundary). `v` holds the known values on
-/// entry and the solution on exit. Cascadic multigrid + SOR.
-pub fn solve_membrane(w: usize, h: usize, unknown: &[bool], v: &mut [f32]) {
-    assert_eq!(unknown.len(), w * h);
-    assert_eq!(v.len(), w * h);
+/// entry and the solution on exit. Cascadic multigrid + SOR. Both buffers hold `w × h` entries,
+/// or the solve is a [`BufferError`] and `v` is left as it was.
+pub fn solve_membrane(w: usize, h: usize, unknown: &[bool], v: &mut [f32]) -> Result<(), BufferError> {
+    check_len("unknown", unknown, w, h, 1)?;
+    check_len("v", v, w, h, 1)?;
     solve_rec(w, h, unknown, v, 0, &|| false);
+    Ok(())
 }
 
 fn solve_rec(w: usize, h: usize, unknown: &[bool], v: &mut [f32], depth: usize, stop: &(dyn Fn() -> bool + Sync)) {
@@ -154,7 +158,9 @@ fn sor(w: usize, h: usize, unknown: &[bool], v: &mut [f32], max_iter: usize, ome
 }
 
 /// Reference solver for tests: plain Gauss–Seidel from a zero start until the update is below `tol`.
-pub fn solve_membrane_reference(w: usize, h: usize, unknown: &[bool], v: &mut [f32], tol: f32, max_iter: usize) {
+pub fn solve_membrane_reference(w: usize, h: usize, unknown: &[bool], v: &mut [f32], tol: f32, max_iter: usize) -> Result<(), BufferError> {
+    check_len("unknown", unknown, w, h, 1)?;
+    check_len("v", v, w, h, 1)?;
     for (x, u) in v.iter_mut().zip(unknown) {
         if *u {
             *x = 0.0;
@@ -186,6 +192,7 @@ pub fn solve_membrane_reference(w: usize, h: usize, unknown: &[bool], v: &mut [f
             break;
         }
     }
+    Ok(())
 }
 
 /// Map `f` over the channels of an interleaved buffer as planar slices (parallel on native).
@@ -214,43 +221,40 @@ fn per_channel(w: usize, h: usize, ch: usize, f: impl Fn(usize) -> Vec<f32> + Sy
 ///
 /// `src`/`dst` are interleaved `w × h × ch`; `mask` has `w × h` entries (`true` = healed). Pixels on the
 /// grid edge that are in the mask see a Neumann (free) boundary there, so callers should leave a one
-/// pixel unmasked margin for a fully Dirichlet problem.
-pub fn seamless_clone(w: usize, h: usize, ch: usize, src: &[f32], dst: &[f32], mask: &[bool]) -> Vec<f32> {
-    assert_eq!(src.len(), w * h * ch);
-    assert_eq!(dst.len(), w * h * ch);
-    assert_eq!(mask.len(), w * h);
-    per_channel(w, h, ch, |c| {
+/// pixel unmasked margin for a fully Dirichlet problem. Buffers of any other length are a
+/// [`BufferError`].
+pub fn seamless_clone(w: usize, h: usize, ch: usize, src: &[f32], dst: &[f32], mask: &[bool]) -> Result<Vec<f32>, BufferError> {
+    check_len("src", src, w, h, ch)?;
+    check_len("dst", dst, w, h, ch)?;
+    check_len("mask", mask, w, h, 1)?;
+    Ok(per_channel(w, h, ch, |c| {
         let mut hv: Vec<f32> = (0..w * h).map(|i| if mask[i] { 0.0 } else { dst[i * ch + c] - src[i * ch + c] }).collect();
-        solve_membrane(w, h, mask, &mut hv);
+        solve_rec(w, h, mask, &mut hv, 0, &|| false);
         (0..w * h).map(|i| if mask[i] { src[i * ch + c] + hv[i] } else { dst[i * ch + c] }).collect()
-    })
+    }))
 }
 
 /// Membrane fill (no source texture): harmonic interpolation of the known pixels into `hole`.
-pub fn membrane_fill(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool]) -> Vec<f32> {
-    per_channel(w, h, ch, |c| {
+/// `img` holds `w × h × ch` samples and `hole` `w × h` entries, or the fill is a [`BufferError`].
+pub fn membrane_fill(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool]) -> Result<Vec<f32>, BufferError> {
+    check_len("img", img, w, h, ch)?;
+    check_len("hole", hole, w, h, 1)?;
+    Ok(per_channel(w, h, ch, |c| {
         let mut v: Vec<f32> = (0..w * h).map(|i| if hole[i] { 0.0 } else { img[i * ch + c] }).collect();
-        solve_membrane(w, h, hole, &mut v);
+        solve_rec(w, h, hole, &mut v, 0, &|| false);
         v
-    })
+    }))
 }
 
 /// [`membrane_fill`] that stops at the next SOR sweep once `ctl` is cancelled.
-pub fn membrane_fill_with(
-    w: usize,
-    h: usize,
-    ch: usize,
-    img: &[f32],
-    hole: &[bool],
-    ctl: &photocraft_raster::Interrupt,
-) -> Result<Vec<f32>, photocraft_raster::Cancelled> {
+pub fn membrane_fill_with(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], ctl: &photocraft_raster::Interrupt) -> Result<Vec<f32>, RunError> {
+    check_len("img", img, w, h, ch)?;
+    check_len("hole", hole, w, h, 1)?;
     ctl.check()?;
     let stop = || ctl.cancelled();
     let out = per_channel(w, h, ch, |c| {
         let mut v: Vec<f32> = (0..w * h).map(|i| if hole[i] { 0.0 } else { img[i * ch + c] }).collect();
-        if hole.len() == w * h && v.len() == w * h {
-            solve_rec(w, h, hole, &mut v, 0, &stop);
-        }
+        solve_rec(w, h, hole, &mut v, 0, &stop);
         v
     });
     ctl.check()?;
@@ -272,7 +276,7 @@ mod tests {
         let unknown = disc(w, h, 40.0, 30.0, 20.0);
         let truth: Vec<f32> = (0..w * h).map(|i| 0.2 + 0.005 * (i % w) as f32 + 0.003 * (i / w) as f32).collect();
         let mut v: Vec<f32> = truth.iter().zip(&unknown).map(|(t, u)| if *u { 0.0 } else { *t }).collect();
-        solve_membrane(w, h, &unknown, &mut v);
+        solve_membrane(w, h, &unknown, &mut v).unwrap();
         let err = v.iter().zip(&truth).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(err < 2e-3, "{err}");
     }
@@ -284,9 +288,9 @@ mod tests {
         // Arbitrary, non-harmonic boundary data.
         let init: Vec<f32> = (0..w * h).map(|i| ((i % w) as f32 * 0.21).sin() * 0.3 + ((i / w) as f32 * 0.13).cos() * 0.2 + 0.5).collect();
         let mut fast = init.clone();
-        solve_membrane(w, h, &unknown, &mut fast);
+        solve_membrane(w, h, &unknown, &mut fast).unwrap();
         let mut reference = init.clone();
-        solve_membrane_reference(w, h, &unknown, &mut reference, 1e-7, 100_000);
+        solve_membrane_reference(w, h, &unknown, &mut reference, 1e-7, 100_000).unwrap();
         let err = fast.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(err < 2e-3, "max error vs reference {err}");
         // Known pixels untouched.
@@ -306,7 +310,7 @@ mod tests {
                 [0.1 + t, 0.2 + t, 0.8 + t]
             })
             .collect();
-        let out = seamless_clone(w, h, ch, &src, &dst, &mask);
+        let out = seamless_clone(w, h, ch, &src, &dst, &mask).unwrap();
         // Mean colour inside the mask matches the destination.
         let inside: Vec<usize> = (0..w * h).filter(|&i| mask[i]).collect();
         for c in 0..ch {
@@ -324,5 +328,33 @@ mod tests {
         assert!(e / (n as f32) < 0.01, "gradient error {}", e / n as f32);
         // Outside untouched.
         assert_eq!(&out[..3], &dst[..3]);
+    }
+
+    /// Regression: short or mismatched buffers used to abort on an `assert_eq!` (or index out of
+    /// range in `membrane_fill`); now they are errors and the inputs are untouched.
+    #[test]
+    fn mismatched_buffers_are_errors() {
+        use photocraft_raster::Interrupt;
+        let (w, h, ch) = (8, 6, 3);
+        let mask = vec![true; w * h];
+        let img = vec![0.5f32; w * h * ch];
+        let mut v = vec![0.25f32; w * h];
+        let short = BufferError::LengthMismatch { buffer: "unknown", expected: w * h, got: 5 };
+        assert_eq!(solve_membrane(w, h, &mask[..5], &mut v), Err(short));
+        assert_eq!(solve_membrane(w, h, &mask, &mut v[..7]), Err(BufferError::LengthMismatch { buffer: "v", expected: w * h, got: 7 }));
+        assert!(v.iter().all(|x| *x == 0.25), "v untouched");
+        assert!(solve_membrane(usize::MAX, 2, &mask, &mut v).is_err());
+        assert!(solve_membrane_reference(w, h, &mask[..5], &mut v, 1e-3, 10).is_err());
+        assert!(matches!(seamless_clone(w, h, ch, &img[..3], &img, &mask), Err(BufferError::LengthMismatch { buffer: "src", .. })));
+        assert!(matches!(seamless_clone(w, h, ch, &img, &img[1..], &mask), Err(BufferError::LengthMismatch { buffer: "dst", .. })));
+        assert!(matches!(seamless_clone(w, h, ch, &img, &img, &mask[..1]), Err(BufferError::LengthMismatch { buffer: "mask", .. })));
+        assert!(matches!(seamless_clone(usize::MAX, usize::MAX, ch, &img, &img, &mask), Err(BufferError::SizeOverflow { .. })));
+        assert!(matches!(membrane_fill(w, h, ch, &img[..10], &mask), Err(BufferError::LengthMismatch { buffer: "img", .. })));
+        assert!(matches!(membrane_fill(w, h, ch, &img, &mask[..10]), Err(BufferError::LengthMismatch { buffer: "hole", .. })));
+        assert!(matches!(membrane_fill_with(w, h, ch, &img[..10], &mask, &Interrupt::NONE), Err(RunError::Buffer(_))));
+        assert!(matches!(membrane_fill_with(w, h, ch, &img, &mask[..10], &Interrupt::NONE), Err(RunError::Buffer(_))));
+        // Well-formed buffers still work.
+        assert_eq!(membrane_fill(w, h, ch, &img, &vec![false; w * h]), Ok(img.clone()));
+        assert_eq!(membrane_fill_with(w, h, ch, &img, &vec![false; w * h], &Interrupt::NONE), Ok(img.clone()));
     }
 }
