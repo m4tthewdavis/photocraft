@@ -1,0 +1,5 @@
+#!/bin/sh
+# Verification gate: runs the full test suite on exactly what is being committed and rejects the
+# commit if it fails or an existing test file was changed. See .claude/gate/README.md.
+# Active in a clone once `.claude/gate/gate.sh install` has set core.hooksPath to this directory.
+exec bash "$(git rev-parse --show-toplevel)/.claude/gate/gate.sh" pre-commit
